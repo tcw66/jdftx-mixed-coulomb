@@ -2,7 +2,13 @@
 
 This implementation adds frozen-core, unpolarized scalar PAW with the internal PBE functional. It reads the supplied JTH PAW-XML atomic datasets directly; UPF conversion is unnecessary. Both CPU and CUDA executables use the same on-site functional and quadrature. CUDA builds evaluate the angular density, PBE, and potential projections on GPU with cached workspaces; CPU builds batch radial shells to reduce thread-launch overhead. Radial electrostatics and density-matrix assembly run on CPU.
 
-This is an initial implementation, with limited numerical validation, rather than a fully validated replacement for established PAW codes. Spin polarization, spin-orbit coupling, ionic forces, stress, relaxation, molecular dynamics, DFPT/phonons, DFT+U, hybrid/meta-GGA functionals, and solvation are rejected. Core orbital eigenstates in the separate `corewf` archive are not calculated. The reconstructed states are the **valence Kohn–Sham states in the frozen-core PAW approximation**.
+This is an initial implementation, with limited numerical validation, rather than a fully validated replacement for established PAW codes. Analytic ionic forces, fixed-cell ionic relaxation, and fixed-cell molecular dynamics are supported for the same frozen-core, unpolarized PBE functional. Spin polarization, spin-orbit coupling, stress, lattice optimization, DFPT/phonons, DFT+U, hybrid/meta-GGA functionals, and solvation are rejected. Core orbital eigenstates in the separate `corewf` archive are not calculated. The reconstructed states are the **valence Kohn–Sham states in the frozen-core PAW approximation**.
+
+## Ionic forces
+
+Use `dump End Forces` to write forces, or `ionic-minimize` to relax ions at a fixed lattice. Forces differentiate the smooth local ionic and frozen-core terms, moving compensation charges, the complete one-center density-matrix functional, nonlocal projectors, and the position-dependent PAW overlap metric. The one-center functional moves with its atom, so its position derivative is propagated through the projector density matrix rather than added as a separate radial force. The smooth frozen-core XC derivative follows the same core-energy convention as the total energy.
+
+Converge the electronic state and both plane-wave cutoffs for force accuracy. At a finite density-grid cutoff, grid integration can produce a small translation-dependent force. Force regressions compare all Cartesian components with central differences of the full energy, including reorthonormalization in the displaced PAW metric. Stress and variable-cell dynamics remain unsupported.
 
 ## Build and run
 

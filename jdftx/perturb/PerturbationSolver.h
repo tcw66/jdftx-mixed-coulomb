@@ -177,6 +177,16 @@ private:
 	void metallicSource();
 	std::vector<matrix> metallicWeights;
 	std::vector<diagMatrix> metallicEnergies, metallicSqrtF;
+	// Only band-space data survive streamed batches. A reconstructed frozen
+	// IBZ offset has a deterministic gauge, so its validated normalization and
+	// eigenrotation can be reapplied without another PW Gram/Hamiltonian build.
+	struct FrozenOffset {
+		matrix rotation,weights;
+		diagMatrix energies;
+		double residual=INFINITY;
+	};
+	std::vector<FrozenOffset> frozenOffsets;
+	vector3<> frozenOffsetsQ;
 	double metallicMu=0., metallicDOS=0.;
 	bool metallicReady=false;
 

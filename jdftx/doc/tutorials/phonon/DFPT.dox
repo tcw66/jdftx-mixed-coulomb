@@ -127,6 +127,16 @@ This control can be combined with q checkpoint batches and changed when resuming
 the same checkpoints. Q batches alone limit the work per job, while k streaming
 limits the workspace within a response calculation.
 
+With `phonon-dfpt-optimize yes` (the default), streamed inner solves tighten
+their accuracy as the certified outer residual falls. The original coupled
+residual bound still decides convergence at the requested `residualTol`;
+the final force contraction uses a tight inner solve. Metallic stored-band
+response components are solved analytically before iterating their orthogonal
+complement, without discarding bands or changing occupations. Residual-only
+sweeps skip bare displacement sources, and only active local offset bases are
+constructed. Per-iteration preparation, solve/density and verification times
+are logged to identify the remaining bottleneck.
+
 GPU nonlocal projectors may also retain significant memory across k points.
 `JDFTX_PROJECTOR_CACHE_MIB=256` bounds their retained cache per species and MPI
 rank; the default remains unlimited. This cache limit changes recomputation,
@@ -173,6 +183,20 @@ requires a phonon q grid contained in the original electronic mesh.
 The full electronic mesh must preserve every spatial symmetry used by the source
 IBZ calculation. An anisotropic electronic mesh breaking those crystal symmetries
 is rejected; use a compatible mesh or explicitly restrict the source symmetry group.
+
+Frozen metallic IBZ offsets additionally retain their validated normalization
+and eigenrotation, energies and susceptibility weights between streamed sweeps.
+Only band-space matrices stay on the host; no full-mesh response wavefunctions
+are retained. For N bands and K local k points this costs approximately
+`64*K*N*N` bytes per rank. Offsets requiring wavefunction refinement use the
+ordinary validation path. `phonon-dfpt-optimize no` disables this reuse and
+adaptive inner tolerances for reference comparisons.
+
+For phonon-only calculations, space-group translations need not land exactly
+on FFT samples: their action on the filtered Hamiltonian is checked using a
+Fourier translation. This prevents harmless origin offsets from disabling
+otherwise valid q and displacement symmetries. Electron-phonon potential
+reconstruction retains its stricter FFT-permutation requirement.
 
 MPI ranks normally divide the electronic k points, with q and displacement
 directions solved sequentially. Set `phonon-dfpt-q-groups 2` to split ranks into
@@ -222,8 +246,14 @@ Add `phonon-dfpt-checkpoint responses` to save each completed symmetry-independe
 q response in a directory. An ordinary calculation with this command reuses
 completed responses and solves only those still missing. Checkpoints are published
 by atomic rename after all displacement responses at a representative pass their
-convergence and Hermiticity checks. An interrupted q must be recomputed; completed
-q points survive. The parent directory must already exist.
+convergence and Hermiticity checks. A separate `.bin.partial` checkpoint is also
+published after each completed independent displacement. Rerunning an interrupted
+q restores its completed displacement prefix, including force columns, residuals
+and optional screened induced potentials. Only the currently unfinished
+displacement must be recomputed. Partial checkpoints use the same physics checks
+and checksum as completed q files, and cannot satisfy a merge. They are removed
+after the completed q checkpoint is published. The parent directory must already
+exist.
 
 For separate jobs, keep a common DFPT input (including the checkpoint directory)
 and add one batch command to each job:

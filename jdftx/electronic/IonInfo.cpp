@@ -206,8 +206,11 @@ void IonInfo::update(Energies& ener)
 
 double IonInfo::ionicEnergyAndGrad()
 {
-	for(auto sp: species) if(sp->isPAW())
-		die("PAW ionic forces and stress are not implemented.\n");
+	bool allPAW = !species.empty();
+	for(auto sp: species) if(!sp->atpos.empty()) {
+		allPAW &= sp->isPAW();
+		if(computeStress && sp->isPAW()) die("PAW stress is not implemented.\n");
+	}
 	const ElecInfo &eInfo = e->eInfo;
 	const ElecVars &eVars = e->eVars;
 	
@@ -259,7 +262,11 @@ double IonInfo::ionicEnergyAndGrad()
 	{	ScalarField VxcCore, VtauCore;
 		ScalarFieldArray Vxc(eVars.n.size()), Vtau;
 		matrix3<> ExcCore_RRT;
-		double ExcCore = e->exCorr(nCore, &VxcCore, false, &tauCore, &VtauCore, (computeStress ? &ExcCore_RRT : 0));
+		// The PAW one-center energy already contains the frozen-core terms.
+		// Match update(): an all-PAW calculation has no isolated smooth-core
+		// self-XC subtraction, so its derivative must not subtract VxcCore.
+		double ExcCore = allPAW ? 0. : e->exCorr(nCore, &VxcCore, false, &tauCore, &VtauCore,
+			(computeStress ? &ExcCore_RRT : 0));
 		e->exCorr(eVars.get_nXC(), &Vxc, false, &eVars.tau, &Vtau);
 		ScalarField VxcAvg = (Vxc.size()==1) ? Vxc[0] : 0.5*(Vxc[0]+Vxc[1]); //spin-avgd potential
 		ccgrad_nCore = eVars.V_cavity + J(VxcAvg - VxcCore);
@@ -311,6 +318,8 @@ double IonInfo::ionicEnergyAndGrad()
 		std::vector<matrix> HVdagCq(species.size()); 
 		EnlAndGrad(qnum, eVars.F[q], eVars.VdagC[q], HVdagCq);
 		augmentDensitySphericalGrad(qnum, eVars.VdagC[q], HVdagCq);
+		// For PAW this includes the on-site density-matrix derivative. The
+		// overlap term below supplies the generalized-eigenproblem Pulay force.
 		//Propagate to atomic positions:
 		for(unsigned sp=0; sp<species.size(); sp++) if(HVdagCq[sp])
 		{	matrix grad_CdagOCq = -(eVars.Hsub_eigs[q] * eVars.F[q]); //gradient of energy w.r.t overlap matrix

@@ -22,7 +22,7 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 		batches,pInfo.phononKBatchSize,gamma ? "global fixed-number Gamma projection" : "full k integration");
 	// Reset only the large per-batch state. XC derivatives and the ground state
 	// stay frozen throughout all sweeps of this displacement.
-	auto prepare=[&](int batch) {
+	auto prepare=[&](int batch,bool needSource) {
 		releasePhononResponse(); metallicReady=false;
 		pInfo.phononKBatchStart=eInfo.qStart+batch*pInfo.phononKBatchSize;
 		pInfo.phononKBatchStop=std::min(eInfo.qStop,pInfo.phononKBatchStart+pInfo.phononKBatchSize);
@@ -31,11 +31,16 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 		pInfo.setup(e,eVars);
 		computeIncommensurateWfns(); pInfo.offsetStatesReady=true;
 		if(metallic()) setupMetallicResponse();
-		state.init(e);
-		pInfo.initInc(state.X,2*eInfo.nStates,eInfo.nBands,&eInfo);
-		for(auto& X:state.X) if(X) X.zero();
-		pInfo.dGradTau.init(e); pInfo.dGradPsi.init(e);
-		calcdGradTau();
+		// Residual verification needs only the frozen orbitals and the
+		// susceptibility map. It never solves a response or applies the bare
+		// atomic perturbation, so avoid building their large PW arrays here.
+		if(needSource) {
+			state.init(e);
+			pInfo.initInc(state.X,2*eInfo.nStates,eInfo.nBands,&eInfo);
+			for(auto& X:state.X) if(X) X.zero();
+			pInfo.dGradTau.init(e); pInfo.dGradPsi.init(e);
+			calcdGradTau();
+		}
 	};
 	auto chargeVector=[&](int k,int sign) {
 		int index=k+sign*eInfo.nStates;
@@ -66,6 +71,15 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 	complex chargeSolution[2]; double chargeNorm[2]={0.,0.};
 	double verified=INFINITY;
 	for(int outer=0;outer<pInfo.phononMixIterations;outer++) {
+		// Early screening iterates need only approximate independent responses.
+		// Tighten with the *certified* coupled residual from the preceding sweep;
+		// the explicit residual below still decides convergence at the original
+		// requested tolerance. Disable with phonon-dfpt-optimize for comparisons.
+		const double innerBudget=0.01*(pInfo.phononOptimize
+			? std::max(pInfo.solverParams.residualTol,std::min(1.,verified))
+			: pInfo.solverParams.residualTol);
+		double innerToleranceMin=INFINITY,innerToleranceMax=0.;
+		double prepareSeconds=0.,solveSeconds=0.,verifySeconds=0.;
 		complexScalarFieldArray density(eVars.n.size()); nullToZero(density,e.gInfo); initZero(density);
 		complexScalarFieldArray densityCharge[2];
 		for(auto& d:densityCharge) { d.resize(eVars.n.size()); nullToZero(d,e.gInfo); initZero(d); }
@@ -75,7 +89,10 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 		// No response wavefunction survives a k batch. All batches see exactly
 		// the same input potential; screening is updated only after this sweep.
 		for(int batch=0;batch<batches;batch++) {
-			prepare(batch);
+			double phaseStart=clock_sec();
+			prepare(batch,true);
+			prepareSeconds+=clock_sec()-phaseStart;
+			phaseStart=clock_sec();
 			PerturbationGradient rhs=clone(sourceGradient());
 			sourceNorm+=dot(rhs,rhs);
 			// addCharge includes a weight. rhs already contains that weight.
@@ -84,8 +101,10 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 			axpy(1.,screeningSource(potential),rhs);
 			SolverParams inner=pInfo.solverParams; inner.algorithm=SolverParams::MINRES;
 			inner.residualDiffThreshold=0.;
-			inner.residualTol=std::min(1e-2,0.01*pInfo.solverParams.residualTol
+			inner.residualTol=std::min(1e-2,innerBudget
 				*sqrt(std::max(1e-300,dot(sourceGradient(),sourceGradient()))/std::max(1e-300,dot(rhs,rhs))));
+			innerToleranceMin=std::min(innerToleranceMin,inner.residualTol);
+			innerToleranceMax=std::max(innerToleranceMax,inner.residualTol);
 			screeningEnabled=false;
 			if(!pInfo.independentBandCG || !solveIndependentBands(rhs,inner)) solve(rhs,inner);
 			PerturbationGradient residual; hessian(residual,state); axpy(1.,rhs,residual);
@@ -109,6 +128,7 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 			}
 			getdnInc(&physical,nullptr,pInfo.dnpq,pInfo.dnmq);
 			density+=pInfo.dnpq;
+			solveSeconds+=clock_sec()-phaseStart;
 			ManagedMemoryBase::reportAllocationCache("streamed k batch complete");
 		}
 		if(gamma) {
@@ -135,16 +155,25 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 		// on the charge tangent, so it cannot increase the inner residual norm.
 		double screeningNorm=0.; complex chargeScreen[2]={};
 		for(int batch=0;batch<batches;batch++) {
-			prepare(batch);
+			double phaseStart=clock_sec();
+			prepare(batch,false);
+			prepareSeconds+=clock_sec()-phaseStart;
+			phaseStart=clock_sec();
 			auto source=screeningSource(difference);
 			screeningNorm+=dot(source,source);
 			complex c[2]={}; addCharge(source.X,c,nullptr);
 			for(int sign=0;sign<2;sign++) chargeScreen[sign]+=c[sign]/weight;
+			verifySeconds+=clock_sec()-phaseStart;
 		}
 		if(gamma) for(int sign=0;sign<2;sign++) mpiWorld->allReduce(chargeScreen[sign],MPIUtil::ReduceSum);
 		screeningNorm=projectedNorm(screeningNorm,chargeScreen,chargeNorm,true);
 		verified=(sqrt(std::max(0.,innerNorm))+sqrt(screeningNorm))/sqrt(std::max(1e-300,sourceNorm));
 		logPrintf("DFPT streamed iteration %d: coupled relative residual bound %.6le.\n",outer+1,verified);
+		logPrintf("DFPT streamed inner tolerance range: %.6le to %.6le (%s budget).\n",
+			innerToleranceMin,innerToleranceMax,pInfo.phononOptimize ? "adaptive" : "fixed");
+		logPrintf("DFPT streamed phase times [s, group head]: prepare %.3f, solve/density %.3f, verify %.3f.\n",
+			prepareSeconds,solveSeconds,verifySeconds);
+		logFlush();
 		if(!std::isfinite(verified)) die("Nonfinite streamed DFPT residual.\n");
 		if(verified<=pInfo.solverParams.residualTol) {
 			if(gamma) logPrintf("DFPT streamed Gamma projection coefficients: %.12le %+.12lei; %.12le %+.12lei.\n",
@@ -152,7 +181,7 @@ std::vector<complex> PerturbationSolver::solvePhononKBatch(
 			// Repeat only the fixed-potential solve, contracting each physical
 			// response before freeing it. This avoids retaining a full k mesh.
 			for(int batch=0;batch<batches;batch++) {
-				prepare(batch);
+				prepare(batch,true);
 				PerturbationGradient rhs=clone(sourceGradient()); axpy(1.,screeningSource(potential),rhs);
 				SolverParams inner=pInfo.solverParams; inner.algorithm=SolverParams::MINRES;
 				inner.residualDiffThreshold=0.; inner.residualTol=0.001*pInfo.solverParams.residualTol

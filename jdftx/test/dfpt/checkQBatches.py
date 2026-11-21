@@ -2,9 +2,11 @@
 """Split/resume/merge DFPT on CPU or CUDA, including common-gauge el-ph export."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import nullcontext
 
 import numpy as np
@@ -81,13 +83,76 @@ dump End None
         checkpointed += 'phonon-dfpt-ibz-storage yes\n'
     batch = checkpointed+'phonon-dfpt-q-batch 1 2\n'
     groups = 'phonon-dfpt-q-groups 2\n' if mpi else ''
+    if 'DFPT_K_BATCH_SIZE' in os.environ:
+        # Interrupt after a displacement has been atomically published, before
+        # the q point finishes. Keep a snapshot even if the process completes
+        # while the test sends termination, then resume precisely that prefix.
+        directory = root/'interrupted'
+        directory.mkdir(exist_ok=True)
+        (directory/'input.in').write_text(batch)
+        process = subprocess.Popen([str(binary), '-c', '1', '-i', 'input.in', '-o', 'output.out'],
+                                   cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        snapshot = None
+        deadline = time.monotonic()+180
+        try:
+            while snapshot is None and time.monotonic()<deadline:
+                for partial in checkpoints.glob('q-*.bin.partial'):
+                    try:
+                        snapshot = (partial.name, partial.read_bytes())
+                    except FileNotFoundError:
+                        continue  # The completed q replaced the partial file.
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.001)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+        assert snapshot is not None, (directory/'output.out').read_text()[-5000:]
+        for path in checkpoints.glob('q-*'):
+            path.unlink()
+        partial = checkpoints/snapshot[0]
+        partial.write_bytes(snapshot[1])
+        # Partial files alone cannot satisfy a merge. Their payload has the
+        # same integrity and physics checks as completed-q checkpoints.
+        log = run(root/'partial-merge', checkpointed+'phonon-dfpt-merge yes\n', success=False)
+        assert 'Missing DFPT checkpoint' in log
+        damaged = bytearray(snapshot[1])
+        damaged[-16] ^= 1
+        partial.write_bytes(damaged)
+        log = run(root/'partial-corrupt', batch, success=False)
+        assert 'Corrupt DFPT checkpoint' in log
+        partial.write_bytes(snapshot[1])
+        log = run(root/'partial-incompatible', batch.replace('residualTol 1e-8', 'residualTol 1e-7'), success=False)
+        assert 'Incompatible DFPT checkpoint' in log
     # The first MPI batch writes two q checkpoints concurrently. Subsequent
     # restarts use different rank/group decompositions of the same k mesh.
     first_launch = [mpi[0], '-n', '4'] if mpi else []
     log = run(root/'batch1', batch+groups, first_launch)
     assert 'DFPT q batch 1/2 complete' in log
+    if 'DFPT_K_BATCH_SIZE' in os.environ:
+        assert 'DFPT partial checkpoint loaded:' in log
+        assert log.count('DFPT phonon q ')<12, log[-5000:]
+        assert not list(checkpoints.glob('*.partial'))
+    if 'DFPT_K_BATCH_SIZE' in os.environ:
+        # Inexact early inner solves must still produce a certified final
+        # response. The output comparisons below use an independent, unstreamed
+        # reference, including metallic Gamma charge projection and finite q.
+        tolerances = re.findall(r'DFPT streamed inner tolerance range: ([\deE+.-]+) to ([\deE+.-]+) \(adaptive budget\)', log)
+        assert tolerances and max(float(hi) for _, hi in tolerances) > 1e-8
+        residuals = re.findall(r'DFPT final relative residual bound: ([\deE+.-]+) \(streamed k batches\)', log)
+        assert residuals and all(float(value) <= 1e-8 for value in residuals)
     if ibz_storage:
         assert 'Deferring full-mesh ground-state reconstruction' in log and 'DFPT IBZ storage ready:' in log
+        if metallic:
+            # Frozen IBZ batches restore validated band rotations; the force
+            # comparisons below include independent reference and cache-off q's.
+            assert 'DFPT frozen offset cache:' in log
         invalid = checkpointed.replace(f"phonon-dfpt-k-batch-size {int(os.environ['DFPT_K_BATCH_SIZE'])}",
                                        'phonon-dfpt-k-batch-size 0')
         rejected = run(root/'invalid-k-batch', invalid, success=False)
@@ -116,7 +181,11 @@ dump End None
     # An interrupted write must never masquerade as a completed q checkpoint.
     (checkpoints/'q-000002.bin.tmp-interrupted').write_bytes(b'incomplete')
     launch = [mpi[0], '-n', '2'] if mpi else []
-    run(root/'batch2', checkpointed+'phonon-dfpt-q-batch 2 2\n'+groups, launch, executable=batch_binary)
+    reference_options = 'phonon-dfpt-optimize no\n' if ibz_storage and metallic else ''
+    log = run(root/'batch2', checkpointed+'phonon-dfpt-q-batch 2 2\n'+groups+reference_options,
+              launch, executable=batch_binary)
+    if reference_options:
+        assert 'DFPT frozen offset cache:' not in log
     assert len(list(checkpoints.glob('q-*.bin'))) == 3
     log = run(root/'merged', merge+groups, launch)
     assert log.count('DFPT checkpoint loaded:') >= 1 and 'DFPT phonon q ' not in log

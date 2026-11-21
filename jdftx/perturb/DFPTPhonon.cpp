@@ -293,20 +293,35 @@ std::vector<QSymmetry> qSymmetries(Everything& e,const vector3<int>& grid,
 			if(!found) {compatible=false; break;}
 		}
 		if(!compatible) continue;
-		// Require an exact permutation of FFT samples, including translations.
+		// Rotations must permute the FFT mesh. Phonon force reconstruction
+		// supports arbitrary fractional translations: evaluate their action on
+		// the band-limited Hamiltonian by a Fourier shift. Electron-phonon
+		// potential reconstruction still requires a permutation of samples.
 		matrix3<int> meshRotation;
 		vector3<int> meshShift;
+		bool translationOnMesh=true;
 		for(int i=0;i<3;i++) {
 			double shift=op.a[i]*S[i];
 			meshShift[i]=int(round(shift));
-			compatible &= fabs(shift-meshShift[i])<1e-8;
+			translationOnMesh &= fabs(shift-meshShift[i])<1e-8;
 			for(int j=0;j<3;j++) {
 				double entry=double(op.rot(i,j))*S[i]/S[j];
 				meshRotation(i,j)=int(round(entry));
 				compatible &= fabs(entry-meshRotation(i,j))<1e-8;
 			}
 		}
+		if(e.pertInfo.phononElectronPhonon && !translationOnMesh) compatible=false;
 		if(!compatible) continue;
+		ScalarField translatedField;
+		const double* transformedPotential=potential;
+		if(!translationOnMesh) {
+			ScalarFieldTilde shifted=clone(filtered);
+			// translate(f,r)(x)=f(x-r). At y=rot*x this gives V(rot*x+a).
+			translate(shifted,-(e.gInfo.R*op.a));
+			translatedField=I(shifted);
+			transformedPotential=translatedField->data();
+			meshShift=vector3<int>();
+		}
 		// Exclude operations broken by external potentials or the electronic state.
 		vector3<int> x;
 		for(x[0]=0;x[0]<S[0] && compatible;x[0]++)
@@ -315,7 +330,7 @@ std::vector<QSymmetry> qSymmetries(Everything& e,const vector3<int>& grid,
 			vector3<int> y=meshRotation*x+meshShift;
 			for(int d=0;d<3;d++) y[d]=(y[d]%S[d]+S[d])%S[d];
 			int ix=(x[0]*S[1]+x[1])*S[2]+x[2],iy=(y[0]*S[1]+y[1])*S[2]+y[2];
-			if(fabs(potential[ix]-potential[iy])>1e-6*potentialScale) {compatible=false; break;}
+			if(fabs(potential[ix]-transformedPotential[iy])>1e-6*potentialScale) {compatible=false; break;}
 		}
 		if(!compatible) continue;
 		QSymmetry sym;
@@ -1104,7 +1119,8 @@ void calculateDFPTPhonons(Everything& e,const MPIUtil* parent)
 			solver.setResponseSymmetries(responseOperations);
 			F=bare+ionicForceMatrix(e.gInfo.R,atoms,q,e.coulombParams);
 			qResiduals.resize(plan.columns.size());
-			for(size_t ia=0;ia<plan.columns.size();ia++) {
+			size_t completed=checkpoint.loadPartial(iq,plan.columns,F,qResiduals,inducedPotentials);
+			for(size_t ia=completed;ia<plan.columns.size();ia++) {
 				int a=plan.columns[ia];
 				logPrintf("DFPT phonon q %d/%d (representative %zu/%zu, group %d/%d), displacement %zu/%zu (Cartesian column %d/%d)\n",iq+1,nq,iRepresentative+1,independent.size(),groupIndex+1,nGroups,ia+1,plan.columns.size(),a+1,nm);
 				p.datom=modes[a];
@@ -1125,6 +1141,7 @@ void calculateDFPTPhonons(Everything& e,const MPIUtil* parent)
 					complex response=p.phononKBatchSize ? streamedForces[b] : solver.forceResponse();
 					F.set(b,a,F(b,a)+response);
 				}
+				checkpoint.savePartial(iq,plan.columns,ia+1,F,qResiduals,inducedPotentials);
 			}
 			solver.reportPhononCache();
 			F=reconstructDisplacements(F,plan);

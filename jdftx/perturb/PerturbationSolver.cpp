@@ -596,6 +596,18 @@ bool PerturbationSolver::solveIndependentBands(const PerturbationGradient& rhs,c
 		Block block; block.k=k; block.sign=sign;
 		block.residual=rhs.X[index]; block.residual*=(-1./responseWeight(k));
 		block.solution=block.residual.similar(); block.solution.zero();
+		if(metallic() && pInfo.phononOptimize) {
+			// The frozen metallic operator is Q(H-epsilon)Q + O P.
+			// Solve the stored-band part P exactly before CG: for the
+			// norm-conserving phonon path O is the cell volume times identity.
+			// Empty source columns then contain only their (tiny) complement,
+			// so ordinary residual pruning removes them without Hamiltonian
+			// applications. No occupation or energy cutoff is introduced.
+			const ColumnBundle& C=pInfo.Cinc[index];
+			ColumnBundle low=C*(C^O(block.residual));
+			block.solution=low*(1./C.basis->gInfo->detR);
+			block.residual-=low;
+		}
 		block.direction=bareBandPrecondition(block.residual,k,sign);
 		totalBands+=eInfo.nBands;
 		for(int band=0;band<eInfo.nBands;band++) block.bands.push_back(band);
@@ -956,13 +968,29 @@ void PerturbationSolver::setupMetallicResponse()
 		for(int sign=0;sign<2;sign++) {
 			int index=k+sign*eInfo.nStates;
 			ColumnBundle& C=pInfo.Cinc[index];
-			ColumnBundle HC;
-			applyH(*C.qnum,eye(eInfo.nBands),HC,C);
-			matrix U;
-			dagger_symmetrize(C^HC).diagonalize(U,metallicEnergies[index]);
-			C=C*U;
+			FrozenOffset* frozen=frozenOffsets.empty() ? nullptr : &frozenOffsets[index];
+			if(frozen && !frozen->energies.empty()) {
+				// computeIncommensurateWfns already restored the complete cached
+				// normalization/eigenrotation of this frozen reconstructed offset.
+				metallicEnergies[index]=frozen->energies;
+			} else {
+				ColumnBundle HC;
+				applyH(*C.qnum,eye(eInfo.nBands),HC,C);
+				matrix U;
+				dagger_symmetrize(C^HC).diagonalize(U,metallicEnergies[index]);
+				C=C*U;
+				if(frozen && frozen->rotation) {
+					frozen->rotation=frozen->rotation*U;
+					frozen->rotation.data(); // Persistent caches stay on the host.
+					frozen->energies=metallicEnergies[index];
+				}
+			}
 			const diagMatrix& eps=metallicEnergies[index];
 			tail=std::max(tail,eInfo.smear(metallicMu,eps.back()));
+			if(frozen && frozen->weights) {
+				metallicWeights[index]=frozen->weights;
+				continue;
+			}
 			matrix W(eInfo.nBands,eInfo.nBands);
 			for(int n=0;n<eInfo.nBands;n++) for(int m=0;m<eInfo.nBands;m++) {
 				double en=eVars.Hsub_eigs[k][n], em=eps[m];
@@ -973,6 +1001,10 @@ void PerturbationSolver::setupMetallicResponse()
 				W.set(m,n,sqrt(std::max(0.,-divided*eInfo.smear(0.,diff))));
 			}
 			metallicWeights[index]=W;
+			if(frozen && !frozen->energies.empty()) {
+				frozen->weights=std::move(W);
+				frozen->weights.data();
+			}
 		}
 	}
 	mpiWorld->allReduce(tail,MPIUtil::ReduceMax);
@@ -1516,6 +1548,15 @@ void PerturbationSolver::computeMetallicGroundStates(bool updateDensity)
 void PerturbationSolver::computeIncommensurateWfns()
 {
 	logPrintf("Computing occupied states at k+q and k-q in the ground-state potential.\n");
+	const bool cacheFrozen=metallic() && usePhononCache()
+		&& pInfo.phononOptimize && pInfo.phononGroundState
+		&& pInfo.phononKBatchSize>0 && pInfo.phononReuseOffsetStates;
+	if(!cacheFrozen) frozenOffsets.clear();
+	else if(frozenOffsets.size()!=size_t(2*eInfo.nStates)
+		|| !(frozenOffsetsQ==pInfo.qvec)) {
+		frozenOffsets.clear(); frozenOffsets.resize(2*eInfo.nStates);
+		frozenOffsetsQ=pInfo.qvec;
+	}
 	MinimizeParams params = e.elecMinParams;
 	params.fpLog = nullLog;
 	params.nIterations = std::max(200, params.nIterations);
@@ -1567,20 +1608,34 @@ void PerturbationSolver::computeIncommensurateWfns()
 		}
 	}
 	double maxResidual = 0.;
-	int nRetries=0,nReused=0,nRefined=0;
+	int nRetries=0,nReused=0,nRefined=0,nCached=0;
 	for(int q=eInfo.qStart; q<eInfo.qStop; q++)
 	for(int sign=0; sign<2; sign++)
 	{
 		if(!pInfo.inPhononKBatch(q)) continue;
 		ColumnBundle& C = pInfo.Cinc[q+sign*eInfo.nStates];
 		bool reuse=reused[q+sign*eInfo.nStates]>=0;
+		FrozenOffset* frozen=cacheFrozen ? &frozenOffsets[q+sign*eInfo.nStates] : nullptr;
+		if(reuse && frozen && frozen->rotation.nRows()==eInfo.nBands
+			&& frozen->energies.size()==size_t(eInfo.nBands)) {
+			// The IBZ source, geometry and Hamiltonian are fixed for this solver's
+			// lifetime. Restore exactly its previously validated offset subspace.
+			C=C*frozen->rotation;
+			frozen->rotation.data();
+			maxResidual=std::max(maxResidual,frozen->residual);
+			nReused++; nCached++;
+			continue;
+		}
+		if(frozen) *frozen=FrozenOffset();
 		if(!reuse) // Transfer periodic parts into an off-mesh basis.
 			for(int b=0; b<C.nCols(); b++) C.setColumn(b,0,eVars.C[q].getColumn(b,0));
-		C = C*invsqrt(C^O(C));
+		matrix normalization=invsqrt(C^O(C));
+		C = C*normalization;
 		OffsetBandMinimizer minimizer(*this,C);
 		ColumnBundle grad;
 		minimizer.compute(&grad,nullptr);
 		double residual=sqrt(dotc(grad,grad).real()/(C.basis->gInfo->detR*C.nCols()));
+		const bool unchanged=reuse && std::isfinite(residual) && residual<=1e-6;
 		if(reuse) nReused++;
 		if(!reuse || !std::isfinite(residual) || residual>1e-6) {
 			if(reuse) nRefined++;
@@ -1598,13 +1653,22 @@ void PerturbationSolver::computeIncommensurateWfns()
 				fprintf(stderr,"Offset-state solve failed on rank %d, k index %d, sign %s, residual %.6le Hartree.\n",
 					mpiWorld->iProcess(),q,sign ? "-q" : "+q",residual);
 		}
+		// Refinement changes the PW subspace and cannot be represented by a
+		// band rotation of the reconstructed source. Cache only pure reuse.
+		if(frozen && unchanged) {
+			frozen->rotation=std::move(normalization);
+			frozen->rotation.data();
+			frozen->residual=residual;
+		}
 		maxResidual=std::max(maxResidual,std::isfinite(residual) ? residual : INFINITY);
 	}
 	mpiWorld->allReduce(maxResidual,MPIUtil::ReduceMax);
 	mpiWorld->allReduce(nRetries,MPIUtil::ReduceSum);
 	mpiWorld->allReduce(nReused,MPIUtil::ReduceSum);
 	mpiWorld->allReduce(nRefined,MPIUtil::ReduceSum);
+	mpiWorld->allReduce(nCached,MPIUtil::ReduceSum);
 	if(pInfo.phononGrid.isNonzero()) logPrintf("DFPT offset-state reuse: %d/%d k/sign pairs (%d required refinement).\n",nReused,2*eInfo.nStates,nRefined);
+	if(nCached) logPrintf("DFPT frozen offset cache: %d reconstructed k/sign pairs restored without revalidation.\n",nCached);
 	if(nRetries) logPrintf("Offset-state Davidson fallback used for %d k/sign pairs.\n",nRetries);
 	logPrintf("Offset-state maximum residual [Hartree]: %.6le\n",maxResidual);
 	if(!std::isfinite(maxResidual) || maxResidual>1e-6)

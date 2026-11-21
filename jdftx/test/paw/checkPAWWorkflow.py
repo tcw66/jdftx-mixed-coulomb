@@ -155,7 +155,12 @@ wannier localizationMeasure RealSpace
     assert (work / "w.mlwfP").stat().st_size > 0
     assert np.isfinite(np.fromfile(work / "w.mlwfP")).all()
     run(exe, "spin-rejected", common + "spintype z-spin\n", False)
-    run(exe, "forces-rejected", common + "dump End Forces\n", False)
+    run(exe, "forces-supported", common + f"initial-state {work}/scf.$VAR\n"
+        + f"dump-name {work}/forces.$VAR\ndump End Forces\n")
+    forces = [line.split()[2:5] for line in (work / "forces.force").read_text().splitlines()
+              if line.startswith('force Si ')]
+    assert len(forces) == 2 and np.isfinite(np.asarray(forces, dtype=float)).all()
+    run(exe, "stress-rejected", common + "dump End Stress\n", False)
     (work / "scf.pawState").unlink()
     run(exe, "missing-state", common + f"fix-electron-density {work}/scf.$VAR\n", False)
     print("PAW SCF/export/restart/Wannier workflow passed")

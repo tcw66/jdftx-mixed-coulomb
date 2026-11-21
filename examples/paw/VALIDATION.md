@@ -93,3 +93,23 @@ The analytic H/P/R outputs were invariant when only the reconstruction cutoff ch
 A separate fixed-density graphene band run exposed an input-geometry mismatch: SCF symmetry moved rounded carbon positions by approximately 1e-6 bohr, while the symmetry-disabled band input retained the unsymmetrized positions. Matching the exact saved SCF coordinates allowed all 164 path points and 20 bands to converge, with identical BandEigs/AEBandEigs values. The geometry check remains strict; its error now reports the saved/current coordinate and recommends using the exact SCF geometry.
 
 The shipped five-point Si band example now disables k-point reordering/folding and assigns weights of 0.2 so they sum to one. Its fixed-density calculation and AE exports also passed a direct GPU smoke check using a saved Si state.
+
+## Ionic forces — 2026-11-20
+
+The analytic ionic force path now includes PAW one-center density-matrix derivatives, moving compensation densities, smooth frozen cores and ionic potentials, nonlocal projectors, and the generalized-overlap Pulay term. The smooth-core XC derivative was corrected to follow the all-PAW total-energy convention. A zero-core dataset no longer enters the nonzero-core tail-truncation routine; the H force regression exposed and now covers that reader crash.
+
+`pawForceFunctional` differentiates the complete energy of a trial occupied subspace reorthonormalized in the displaced PAW metric. This checks the force functional without relying on cancellation from SCF convergence. Central differences use a 2e-5 bohr Cartesian step, distorted two-atom cells, and finite k points. Maximum absolute errors over all six components were:
+
+| Dataset/backend | Maximum error, Ha/bohr |
+|---|---:|
+| H CPU | 2.8e-10 |
+| O CPU | 7.9e-9 |
+| Si CPU | 5.0e-9 |
+| Zr CPU | 7.1e-8 |
+| Nb CPU | 5.5e-8 |
+| Si CUDA | 6.9e-9 |
+| Si two-rank MPI | 5.3e-9 |
+
+A separate CUDA SCF test compares independently converged energy differences with the three nonzero force components on distorted diamond Si. The maximum difference was 4.9e-8 Ha/bohr. A common small translation passed the finite-grid tolerance; one ionic relaxation step lowered the energy from -579.9918371646 to -580.0044998970 Ha. A fixed-cell NVE trajectory completed one 0.1 fs step. These are implementation checks at coarse cutoffs, not material convergence or long-trajectory validation. Stress and variable-cell dynamics remain rejected.
+
+Rebuilt CPU/CUDA executables and retained diagnostic outputs for this run are in `build/` and `/data2/tyler/Nb-ZrO2-Nb/dfpt-performance/`, respectively. Installed workstation/node launchers were not replaced.

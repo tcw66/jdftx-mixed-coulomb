@@ -56,15 +56,15 @@ void SpeciesInfo::readPAW(istream &input)
 		die("PAW requires internal PBE without alternate functionals.\n");
 	if (e->eInfo.spinType != SpinNone)
 		die("PAW currently requires unpolarized scalar wavefunctions.\n");
-	if (e->ionicMinParams.nIterations || e->latticeMinParams.nIterations || e->ionicDynParams.nSteps ||
-	    e->vibrations || e->iInfo.computeStress || e->pertInfo.solverParams.nIterations ||
+	if (e->latticeMinParams.nIterations || e->vibrations || e->iInfo.computeStress ||
+	    e->pertInfo.solverParams.nIterations ||
 	    e->pertInfo.phononGrid.isNonzero())
-		die("PAW currently supports fixed ions only (no forces, stress, MD, or response).\n");
+		die("PAW does not yet support stress, lattice optimization, vibrations, or response.\n");
 	if (!plusU.empty() || e->eVars.fluidParams.fluidType != FluidNone || e->berryPhase)
 		die("PAW does not yet support DFT+U, solvation, or Berry-phase electric fields.\n");
 	for (const auto &item : e->dump)
-		if (item.second == DumpForces || item.second == DumpStress)
-			die("PAW force and stress output is not implemented.\n");
+		if (item.second == DumpStress)
+			die("PAW stress output is not implemented.\n");
 
 	Z = paw->valence;
 	atomicNumber = paw->atomicNumber;
@@ -145,7 +145,10 @@ void SpeciesInfo::readPAW(istream &input)
 	radial.transform(0, dg, ngloc, VlocRadial);
 	radial = paw->grid;
 	radial.f = paw->corePS;
-	setCore(radial);
+	// Core-free datasets (notably H) have an identically zero radial core.
+	// setCore's tail truncation requires a nonzero integrated density.
+	if(std::any_of(radial.f.begin(),radial.f.end(),[](double value) { return value!=0.; }))
+		setCore(radial);
 	setPsi(psi);
 	paw->rho.assign(atpos.size(), zeroes(paw->channels.size(), paw->channels.size()));
 	for (matrix &rho : paw->rho)
@@ -155,7 +158,7 @@ void SpeciesInfo::readPAW(istream &input)
 			rho.set(i, i, st.occupation / (2 * st.l + 1));
 		}
 	paw->potential = paw->rho;
-	logPrintf("  PAW: frozen-core all-electron valence reconstruction enabled; fixed ions, internal PBE.\n");
+	logPrintf("  PAW: frozen-core all-electron valence reconstruction and ionic forces enabled; internal PBE.\n");
 }
 
 void SpeciesInfo::pawAccumulateDensity(const QuantumNumber &q, const diagMatrix &f, const matrix &projections)
@@ -175,6 +178,14 @@ double SpeciesInfo::pawEnergyAndPotential(const ExCorr &xc)
 	if (!paw)
 		return 0.;
 	double energy = 0.;
+	// The one-center functional is evaluated in each atom's own coordinates.
+	// Its kinetic, electrostatic, zero-potential and AE-minus-PS XC corrections
+	// depend on positions only through rho = P f P^dagger. The derivative stored
+	// here is propagated through moving projectors by
+	// augmentDensitySphericalGrad -> accumNonlocalForces, together with the
+	// generalized-overlap derivative. Translating compensation densities,
+	// smooth core/ionic potentials and ion-ion terms uses the usual grid/local
+	// and pair force paths; adding another on-site force would double count it.
 	for (size_t a = 0; a < atpos.size(); a++)
 		energy += paw->energyAndPotential(paw->rho[a], xc, paw->potential[a]);
 	return energy;

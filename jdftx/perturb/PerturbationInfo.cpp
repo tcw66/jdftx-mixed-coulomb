@@ -333,6 +333,11 @@ void PerturbationInfo::setupkpoints(const Everything &e, const ElecInfo &eInfo)
 	if(fullMeshResponse && !kiVerbose) logSuspend();
 	for(int q=0; q<eInfo.nStates; q++)
 	{
+		// Streamed responses only allocate the local active batch. Constructing
+		// every offset basis on every rank repeats a full-mesh cutoff search
+		// twice per outer sweep, although none of those other bases are used.
+		if(phononOptimize && phononGrid.isNonzero() && phononKBatchStart>=0
+			&& (!eInfo.isMine(q) || !inPhononKBatch(q))) continue;
 		kplusq_basis[q].setup(gInfoBasis, e.iInfo, e.cntrl.Ecut, kplusq_vectors[q].k);
 		kminusq_basis[q].setup(gInfoBasis, e.iInfo, e.cntrl.Ecut, kminusq_vectors[q].k);
 	}
@@ -342,6 +347,8 @@ void PerturbationInfo::setupkpoints(const Everything &e, const ElecInfo &eInfo)
 	logPrintf("Printing k, k+q, and k-q vectors:\n");
 	for(int q=0; q<eInfo.nStates; q++)
 	{
+		if(phononOptimize && phononGrid.isNonzero() && phononKBatchStart>=0
+			&& (!eInfo.isMine(q) || !inPhononKBatch(q))) continue;
 		logPrintf("index: %5d, k=[ %+.7f %+.7f %+.7f ]  weight=%.9f\n", q, eInfo.qnums[q].k[0], eInfo.qnums[q].k[1], eInfo.qnums[q].k[2], eInfo.qnums[q].weight);
 		logPrintf("index: %5d, k+q=[ %+.7f %+.7f %+.7f ]  weight=%.9f\n", q, kplusq_vectors[q].k[0], kplusq_vectors[q].k[1], kplusq_vectors[q].k[2], kplusq_vectors[q].weight);
 		logPrintf("index: %5d, k-q=[ %+.7f %+.7f %+.7f ]  weight=%.9f\n", q, kminusq_vectors[q].k[0], kminusq_vectors[q].k[1], kminusq_vectors[q].k[2], kminusq_vectors[q].weight);

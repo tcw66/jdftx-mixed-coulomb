@@ -11,7 +11,7 @@ This version of [JDFTx](https://github.com/shankar1729/jdftx) provides:
   solver, symmetry and cache optimizations.
 - Occupied-state Berry-phase bulk polarization and self-consistent finite-field
   dielectric tensors, with ionic and unit-cell relaxation.
-- Experimental native JTH PAW-XML support for fixed-ion, unpolarized PBE,
+- Experimental native JTH PAW-XML support for unpolarized PBE with ionic forces,
   including all-electron valence reconstruction and Wannier matrix elements.
   See the [PAW guide and examples](examples/paw/README.md).
 - CPU and CUDA executables in one shared build directory.
@@ -161,7 +161,8 @@ phonon plotting dependencies are listed with their workflows.
 
 ## PAW datasets, cutoffs and all-electron output
 
-The experimental PAW implementation supports fixed-ion, unpolarized PBE in
+The experimental PAW implementation supports unpolarized PBE and analytic
+ionic forces for fixed-cell relaxation and dynamics in
 `jdftx` and `jdftx_gpu`, with PAW overlap and momentum corrections in `wannier`
 and `wannier_gpu`. Supply the full-resolution PBE atomic datasets from the
 [JTH library](https://www.abinit.org/atomic_data/paw/), extract them locally, and

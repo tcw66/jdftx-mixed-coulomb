@@ -21,8 +21,10 @@ env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
 common = f'''lattice face-centered Cubic 10.26
 coords-type lattice
 ion-species {pseudo}
-ion Si 0 0 0 1
-ion Si 0.25 0.25 0.25 1
+# A harmless origin shift makes symmetry translations miss the FFT grid.
+# Their exact Fourier action must still permit force/displacement reduction.
+ion Si 0.000000002961574 -0.000000001020795 0 1
+ion Si 0.250000002961574 0.249999998979205 0.25 1
 symmetries none
 elec-cutoff 8
 kpoint-folding 2 2 2

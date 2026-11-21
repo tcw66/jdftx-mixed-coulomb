@@ -5,6 +5,7 @@
 #define JDFTX_PERTURB_DFPTCHECKPOINT_H
 
 #include <cerrno>
+#include <memory>
 #include <sys/stat.h>
 
 const std::vector<string>& getPseudopotentialPrefixes(); // commands/ion_species.cpp
@@ -42,6 +43,7 @@ class DFPTCheckpoint {
 		char suffix[64]; snprintf(suffix,sizeof(suffix),"/q-%06d.bin",iq+1);
 		return directory+suffix;
 	}
+	string partialFilename(int iq) const { return filename(iq)+".partial"; }
 	void header(DFPTCheckpointStream& stream,int iq,const std::vector<int>& columns) {
 		std::ostringstream out;
 		out << metadata << "\nq " << iq << " columns";
@@ -174,6 +176,71 @@ public:
 		logPrintf("DFPT checkpoint loaded: q %d (%zu completed responses).\n",iq+1,columns.size());
 		return true;
 	}
+	// Partial files contain the unreconstructed force matrix and a completed
+	// prefix of independent displacements. Keep them separate from completed-q
+	// checkpoints so a merge can never mistake unfinished responses for a q point.
+	size_t loadPartial(int iq,const std::vector<int>& columns,matrix& force,std::vector<double>& residuals,
+		std::vector<complexScalarFieldArray>& potentials) {
+		if(directory.empty()) return 0;
+		FILE* fp=nullptr; bool found=false;
+		if(mpiWorld->isHead()) {
+			fp=fopen(partialFilename(iq).c_str(),"rb"); found=fp;
+			if(!fp && errno!=ENOENT) die_alone("Cannot read partial DFPT checkpoint '%s'.\n",partialFilename(iq).c_str());
+		}
+		mpiWorld->bcast(found);
+		if(!found) return 0;
+		uint64_t completed=0;
+		std::unique_ptr<DFPTCheckpointStream> stream;
+		if(fp) {
+			stream.reset(new DFPTCheckpointStream(fp,false)); header(*stream,iq,columns);
+			stream->bytes(&completed,sizeof(completed));
+			if(!completed || completed>columns.size()) die_alone("Invalid partial DFPT checkpoint response count.\n");
+		}
+		mpiWorld->bcast(completed);
+		residuals.assign(columns.size(),0.);
+		if(e.pertInfo.phononElectronPhonon) {
+			potentials.resize(completed);
+			for(auto& potential:potentials) {
+				potential.resize(e.eVars.n.size());
+				for(auto& field:potential) field=complexScalarFieldData::alloc(e.gInfo);
+			}
+		}
+		if(fp) {
+			stream->bytes(force.data(),force.nRows()*force.nCols()*sizeof(complex));
+			stream->bytes(residuals.data(),completed*sizeof(double));
+			for(auto& potential:potentials) for(auto& field:potential)
+				stream->bytes(field->data(),field->nElem*sizeof(complex));
+			stream->finish(); fclose(fp);
+		}
+		mpiWorld->bcastData(force); mpiWorld->bcastData(residuals);
+		for(size_t i=0;i<completed;i++) if(!std::isfinite(residuals[i]) || residuals[i]<0.)
+			die("Invalid partial DFPT checkpoint residual.\n");
+		for(auto& potential:potentials) for(auto& field:potential) field->bcastData(mpiWorld);
+		logPrintf("DFPT partial checkpoint loaded: q %d (%zu/%zu completed responses).\n",iq+1,size_t(completed),columns.size());
+		return completed;
+	}
+	void savePartial(int iq,const std::vector<int>& columns,size_t count,matrix& force,std::vector<double>& residuals,
+		std::vector<complexScalarFieldArray>& potentials) {
+		if(directory.empty() || !mpiWorld->isHead()) return;
+		assert(count && count<=columns.size() && residuals.size()==columns.size());
+		assert(!e.pertInfo.phononElectronPhonon || potentials.size()==count);
+		string target=partialFilename(iq),temporary=target+".tmp-XXXXXX";
+		std::vector<char> name(temporary.begin(),temporary.end()); name.push_back('\0');
+		int fd=mkstemp(name.data());
+		if(fd<0) die_alone("Cannot create partial DFPT checkpoint temporary file.\n");
+		FILE* fp=fdopen(fd,"wb");
+		if(!fp) die_alone("Cannot open partial DFPT checkpoint temporary stream.\n");
+		DFPTCheckpointStream stream(fp,true); header(stream,iq,columns);
+		uint64_t completed=count; stream.bytes(&completed,sizeof(completed));
+		stream.bytes(force.data(),force.nRows()*force.nCols()*sizeof(complex));
+		stream.bytes(residuals.data(),count*sizeof(double));
+		for(auto& potential:potentials) for(auto& field:potential)
+			stream.bytes(field->data(),field->nElem*sizeof(complex));
+		stream.finish();
+		if(fflush(fp) || fsync(fd) || fclose(fp) || rename(name.data(),target.c_str()))
+			die_alone("Cannot publish partial DFPT checkpoint '%s'.\n",target.c_str());
+		logPrintf("DFPT partial checkpoint saved: q %d (%zu/%zu completed responses).\n",iq+1,count,columns.size());
+	}
 	void save(int iq,const std::vector<int>& columns,matrix& force,std::vector<double>& residuals,
 		std::vector<complexScalarFieldArray>& potentials) {
 		if(directory.empty() || !mpiWorld->isHead()) return;
@@ -191,6 +258,8 @@ public:
 		stream.finish();
 		if(fflush(fp) || fsync(fd) || fclose(fp) || rename(name.data(),target.c_str()))
 			die_alone("Cannot publish DFPT checkpoint '%s'.\n",target.c_str());
+		if(unlink(partialFilename(iq).c_str()) && errno!=ENOENT)
+			die_alone("Cannot remove completed partial DFPT checkpoint.\n");
 		logPrintf("DFPT checkpoint saved: q %d.\n",iq+1);
 	}
 };
