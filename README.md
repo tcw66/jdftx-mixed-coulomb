@@ -29,6 +29,7 @@ in the relevant sections.
 ## Contents
 
 - [Build](#build)
+- [CIDER calculations and restarts](#cider-calculations-and-restarts)
 - [PAW datasets, cutoffs and all-electron output](#paw-datasets-cutoffs-and-all-electron-output)
 - [Wannier localization and fixed centers](#wannier-localization-and-fixed-centers)
 - [KI and original PBE band comparison](#ki-and-original-pbe-band-comparison)
@@ -179,6 +180,73 @@ See the [CIDER guide](examples/cider/README.md) for models and validation limits
 
 Python 3 is needed for utility wrappers and regression scripts; band and
 phonon plotting dependencies are listed with their workflows.
+
+## CIDER calculations and restarts
+
+Select the functional and PAW dataset together. For example, an Ag calculation
+using 30% DTR exchange can share the following `common.in` between relaxation,
+SCF, and band-structure inputs:
+
+```text
+include latMin.lattice
+include latMin.ionpos
+coords-type Cartesian
+elec-ex-corr CIDER23X_NL_MGGA_DTR 0.30
+ion-species CIDER/$ID_PBE.xml
+elec-cutoff 20 100
+elec-smearing Fermi 0.01
+```
+
+Here the included files supply the lattice and Cartesian ion positions.
+The cutoff and smearing values are starting settings for Ag; check convergence
+for the intended observable. Choose the k-point mesh for the supplied cell.
+The default Ag PAW dataset has 17 valence electrons, so a band count chosen
+for an 11-electron potential may be too small. Omit `elec-n-bands` to let JDFTx
+choose it from the dataset's atomic orbitals, or specify enough occupied and
+empty bands for the intended band structure or Wannier subspace.
+
+A corresponding slab `totalE.in` is:
+
+```text
+include common.in
+kpoint-folding 12 12 1
+electronic-scf nIterations 1000
+converge-empty-states yes
+dump-name totalE.$VAR
+dump End State BandEigs EigStats Kpoints Momenta Vscloc ElecDensity KEDensity
+```
+
+Run from the calculation directory with `jdftx -i totalE.in -o totalE.out`
+or use `jdftx_gpu`. Add `-n` for initialization checks without running SCF.
+For a bulk cell, sample the third reciprocal direction as well.
+Use the same functional, mixing fraction, and dataset for energy references.
+
+Start a fresh SCF calculation when switching from SG15 norm-conserving
+potentials to CIDER PAW datasets. Leave `initial-state` disabled for that first
+run; existing wavefunctions, fillings, and SCF history can have incompatible
+dimensions or represent a different electronic problem. Once a compatible
+CIDER/PAW state exists, add `initial-state totalE.$VAR` to restart it with
+matching geometry, basis, band count, and k mesh. Fixed-cell ionic relaxation
+can use the same common settings; native PAW lattice optimization is unsupported.
+
+For a subsequent band path, use a separate input:
+
+```text
+include common.in
+include bandstruct.kpoints
+fix-electron-density totalE.$VAR
+dump-name bandstruct.$VAR
+dump End BandEigs
+```
+
+`bandstruct.kpoints` must contain the explicit sampling points for the path.
+Keep the SCF density and its accompanying `totalE.pawState` file together. CIDER is a
+meta-GGA and also needs the saved kinetic-energy density (`totalE.tau`),
+which is why the SCF dump requests `KEDensity` as well as `ElecDensity`.
+`fix-electron-density` and `fix-electron-potential` are for fixed-Hamiltonian
+calculations and cannot be combined with `electronic-scf`.
+See the [CIDER guide](examples/cider/README.md) for the full-XC model,
+runtime dependencies, and implementation validation.
 
 ## PAW datasets, cutoffs and all-electron output
 
