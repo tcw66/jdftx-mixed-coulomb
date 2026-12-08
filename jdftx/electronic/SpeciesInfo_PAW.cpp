@@ -7,6 +7,33 @@
 #include <core/SphericalHarmonics.h>
 #include <stdexcept>
 
+static void symmetrizePAWMatrices(const Everything& e, const SpeciesInfo& sp,
+    std::vector<matrix>& matrices)
+{
+	const PAW& paw = *sp.paw;
+	size_t isp=0;
+	while(e.iInfo.species[isp].get()!=&sp) ++isp;
+	const auto& map=e.symm.getAtomMap()[isp];
+	const size_t nsym=e.symm.getMatrices().size();
+	if(nsym==1) return;
+	std::vector<matrix> result(sp.atpos.size(),zeroes(paw.channels.size(),paw.channels.size()));
+	for(size_t s=0;s<nsym;s++)
+	{
+		matrix rotation=zeroes(paw.channels.size(),paw.channels.size());
+		int offset=0;
+		for(int l=0;l<=paw.lMax;l++)
+			for(const auto& state:paw.states) if(state.l==l)
+			{
+				const int count=2*l+1;
+				rotation.set(offset,offset+count,offset,offset+count,e.symm.getSphericalMatrices(l,false)[s]);
+				offset+=count;
+			}
+		for(size_t a=0;a<sp.atpos.size();a++)
+			result[map[a][s]]+=(1./nsym)*rotation*matrices[a]*dagger(rotation);
+	}
+	matrices=std::move(result);
+}
+
 // Reconstruction is called only for k points owned by this MPI rank. None of
 // its radial transforms may invoke MPI collectives: ranks may own different
 // numbers of k points, or no k points at all.
@@ -53,7 +80,7 @@ void SpeciesInfo::readPAW(istream &input)
 		die("%s\n", ex.what());
 	}
 	if (!e->exCorr.supportsPAW() || !e->exCorrDiff.empty())
-		die("PAW requires internal PBE without alternate functionals.\n");
+		die("PAW requires internal PBE or a supported CIDER functional without alternate functionals.\n");
 	if (e->eInfo.spinType != SpinNone)
 		die("PAW currently requires unpolarized scalar wavefunctions.\n");
 	if (e->latticeMinParams.nIterations || e->vibrations || e->iInfo.computeStress ||
@@ -70,8 +97,11 @@ void SpeciesInfo::readPAW(istream &input)
 	atomicNumber = paw->atomicNumber;
 	coreRadius = paw->radius;
 	Citations::add("Projector augmented wave", "P. E. Blochl, Phys. Rev. B 50, 17953 (1994)");
-	Citations::add("JTH PAW datasets",
-	               "F. Jollet, M. Torrent and N. Holzwarth, Comput. Phys. Commun. 185, 1246 (2014)");
+	if (paw->sourceXML.find("name=\"gpaw-") != std::string::npos)
+		Citations::add("GPAW PAW datasets", "J. Enkovaara et al., J. Phys.: Condens. Matter 22, 253202 (2010)");
+	else if (paw->sourceXML.find("atompaw") != std::string::npos)
+		Citations::add("JTH PAW datasets",
+		               "F. Jollet, M. Torrent and N. Holzwarth, Comput. Phys. Commun. 185, 1246 (2014)");
 	const double dg = e->gInfo.dGradial;
 	const int ng = int(ceil(e->gInfo.GmaxSphere / dg)) + 5, ngloc = int(ceil(e->gInfo.GmaxGrid / dg)) + 5;
 	const int nl = paw->lMax + 1;
@@ -133,7 +163,9 @@ void SpeciesInfo::readPAW(istream &input)
 				radial.f = paw->shape[l];
 				for (double &x : radial.f)
 					x *= q;
-				radial.transform(l, dg, ngloc, Qradial[{a.l, a.p, b.l, b.p, l}]);
+				QijIndex key = {a.l, a.p, b.l, b.p, l};
+				if(a.l < b.l || (a.l == b.l && a.p < b.p)) key = {b.l, b.p, a.l, a.p, l};
+				radial.transform(l, dg, ngloc, Qradial[key]);
 			}
 		}
 	// Smooth ionic potential has tail -Z/r, handled by the existing Coulomb code.
@@ -145,9 +177,25 @@ void SpeciesInfo::readPAW(istream &input)
 	radial.transform(0, dg, ngloc, VlocRadial);
 	radial = paw->grid;
 	radial.f = paw->corePS;
+	if(e->exCorr.usesCider())
+	{
+		// Use the supplied PAW core fields directly. setCore estimates tau from
+		// nCore before we can replace it; that norm-conserving approximation can
+		// fail for valid PAW core profiles (for example the GPAW Ag setup).
+		radial.transform(0, dg, ngloc, nCoreRadial);
+		bool hasCore = std::any_of(paw->corePS.begin(), paw->corePS.end(), [](double x) { return x!=0.; });
+		if(hasCore && (paw->coreTauPS.empty() || paw->coreTauAE.empty()))
+			die("CIDER PAW requires the dataset's AE and pseudo core kinetic-energy densities.\n");
+		if(!paw->coreTauPS.empty())
+		{
+			radial = paw->grid;
+			radial.f = paw->coreTauPS;
+			radial.transform(0, dg, ngloc, tauCoreRadial);
+		}
+	}
 	// Core-free datasets (notably H) have an identically zero radial core.
 	// setCore's tail truncation requires a nonzero integrated density.
-	if(std::any_of(radial.f.begin(),radial.f.end(),[](double value) { return value!=0.; }))
+	else if(std::any_of(radial.f.begin(),radial.f.end(),[](double value) { return value!=0.; }))
 		setCore(radial);
 	setPsi(psi);
 	paw->rho.assign(atpos.size(), zeroes(paw->channels.size(), paw->channels.size()));
@@ -158,7 +206,9 @@ void SpeciesInfo::readPAW(istream &input)
 			rho.set(i, i, st.occupation / (2 * st.l + 1));
 		}
 	paw->potential = paw->rho;
-	logPrintf("  PAW: frozen-core all-electron valence reconstruction and ionic forces enabled; internal PBE.\n");
+	paw->ciderPotential.assign(atpos.size(), zeroes(paw->channels.size(), paw->channels.size()));
+	paw->ciderForces.resize(atpos.size());
+	logPrintf("  PAW: frozen-core all-electron valence reconstruction and ionic forces enabled; XC from selected functional.\n");
 }
 
 void SpeciesInfo::pawAccumulateDensity(const QuantumNumber &q, const diagMatrix &f, const matrix &projections)
@@ -187,7 +237,13 @@ double SpeciesInfo::pawEnergyAndPotential(const ExCorr &xc)
 	// smooth core/ionic potentials and ion-ion terms uses the usual grid/local
 	// and pair force paths; adding another on-site force would double count it.
 	for (size_t a = 0; a < atpos.size(); a++)
+	{
 		energy += paw->energyAndPotential(paw->rho[a], xc, paw->potential[a]);
+		if(xc.usesCider()) paw->potential[a] += paw->ciderPotential[a];
+	}
+	// rho is a symmetry projection of the representative-k orbital matrices.
+	// Apply its self-adjoint projection to the complete one-center gradient.
+	if(xc.usesCider()) symmetrizePAWMatrices(*e,*this,paw->potential);
 	return energy;
 }
 
@@ -238,29 +294,7 @@ void SpeciesInfo::pawSymmetrizeDensity()
 		for (size_t i = 0; i < r.nData(); i++)
 			r.data()[i] = r.data()[i].real();
 	}
-	size_t isp = 0;
-	while (e->iInfo.species[isp].get() != this)
-		++isp;
-	const auto &map = e->symm.getAtomMap()[isp];
-	size_t nsym = e->symm.getMatrices().size();
-	std::vector<matrix> symrho(atpos.size(), zeroes(paw->channels.size(), paw->channels.size()));
-	for (size_t s = 0; s < nsym; s++)
-	{
-		matrix rotation = zeroes(paw->channels.size(), paw->channels.size());
-		int offset = 0;
-		for (int l = 0; l <= paw->lMax; l++)
-			for (const auto &st : paw->states)
-				if (st.l == l)
-				{
-					int count = 2 * l + 1;
-					rotation.set(offset, offset + count, offset, offset + count,
-					             e->symm.getSphericalMatrices(l, false)[s]);
-					offset += count;
-				}
-		for (size_t a = 0; a < atpos.size(); a++)
-			symrho[map[a][s]] += (1. / nsym) * rotation * paw->rho[a] * dagger(rotation);
-	}
-	paw->rho = std::move(symrho);
+	symmetrizePAWMatrices(*e,*this,paw->rho);
 }
 
 matrix SpeciesInfo::pawOverlap(const vector3<> &dk) const

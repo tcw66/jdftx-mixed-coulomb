@@ -185,6 +185,34 @@ paw-reconstruction-cutoff 30
             np.testing.assert_allclose(actual, coeff, rtol=0, atol=3e-10)
             for suffix, expected in saved.items():
                 np.testing.assert_allclose(np.fromfile(str(prefix)+suffix), expected, rtol=0, atol=2e-9)
+    # Audit actual atomic trial projections on every full-mesh k point.
+    audit_base = common + f"wannier-initial-state {work}/scf.$VAR\nwannier-dump-name {work}/metric.$VAR\n"
+    audit = run(work, wannier, "metric", audit_base +
+                "wannier-center Si 1 s\nwannier-center Si 1 px\nwannier-center Si 1 py\nwannier-center Si 1 pz\n"
+                "wannier-minimize nIterations 0 fdTest yes\n")
+    assert "PAW trial metric audit: 8 k points" in audit
+    # An orbital-dependent phase preserves spreads/centers but can make H(R) complex.
+    # The complete Hamiltonian must survive the legacy real-only writer.
+    complex_prefix = work / "complex"
+    for suffix in (".mlwfU", ".mlwfState", ".mlwfM0"):
+        shutil.copyfile(str(prefix)+suffix, str(complex_prefix)+suffix)
+    raw = np.fromfile(str(complex_prefix)+".mlwfU", dtype="<c16")
+    count = rotations.size
+    rephased = rotations * np.exp(.47j*np.arange(meta["orbitals"]))
+    raw[:count] = rephased.swapaxes(1, 2).ravel()
+    raw.tofile(str(complex_prefix)+".mlwfU")
+    complex_base = base.replace(str(prefix)+".$VAR", str(complex_prefix)+".$VAR")
+    complex_log = run(work, wannier, "complex", complex_base +
+                      "wannier loadRotations yes\nwannier-minimize nIterations 0\n")
+    assert "Writing the full matrix as mlwfHcomplex" in complex_log
+    h = np.array([u.conj().T @ (bloch.eigenvalues[entry["reduced_state"], :, None]*u)
+                  for u, entry in zip(rephased, meta["kmesh"])])
+    kmesh = np.array([entry["k"] for entry in meta["kmesh"]])
+    cells = np.array(list(np.ndindex(2, 2, 2)))
+    phase = np.exp(-2j*np.pi*(cells @ kmesh.T))/len(kmesh)
+    expected = np.einsum("ck,kij->cij", phase, h)
+    actual = np.fromfile(str(complex_prefix)+".mlwfHcomplex", dtype="<c16").reshape(expected.shape).swapaxes(-1, -2)
+    np.testing.assert_allclose(actual, expected, atol=2e-9, rtol=0)
     # Reuse the fixed Wannier gauge to test each wavefunction selector independently.
     for option, reciprocal_output in [("saveAEWfns", True), ("saveAEWfnsRealSpace", False)]:
         output = work / option

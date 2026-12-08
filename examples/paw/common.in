@@ -4,4 +4,4 @@ lattice Face-Centered Cubic 10.26
 ion Si 0 0 0 0
 ion Si 0.25 0.25 0.25 0
 elec-cutoff 20 120
-elec-n-bands 20
+elec-n-bands 12

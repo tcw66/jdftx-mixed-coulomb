@@ -18,6 +18,9 @@ along with JDFTx.  If not, see <http://www.gnu.org/licenses/>.
 -------------------------------------------------------------------*/
 
 #include <electronic/ExCorr.h>
+#ifdef CIDER_ENABLED
+#include <electronic/CiderInterface.h>
+#endif
 #include <electronic/Basis.h>
 #include <electronic/Everything.h>
 #include <electronic/ExactExchange.h>
@@ -391,6 +394,29 @@ void ExCorr::setup(const Everything& everything)
 
 	switch(exCorrType)
 	{
+#ifdef CIDER_ENABLED
+		case ExCorrCIDER26XCSURFSCI:
+		case ExCorrCIDER23X_NL_MGGA_DTR:
+		{
+			if(kineticType != KineticNone) die("CIDER is an electronic XC functional, not a fluid kinetic functional.\n");
+			if(e->eInfo.isNoncollinear()) die("CIDER currently supports only unpolarized and collinear spin densities.\n");
+			const bool dtr=exCorrType==ExCorrCIDER23X_NL_MGGA_DTR;
+			cider = std::make_shared<CiderInterface>(exCorrTypeMap.getString(exCorrType),dtr ? ciderXmix : 1.);
+			if(dtr)
+			{
+				logPrintf("Initialized CIDER23X_NL_MGGA_DTR via CiderPress: %.17g PBE exchange + %.17g CIDER exchange + PBE correlation.\n",
+					1.-ciderXmix,ciderXmix);
+				Citations::add(citeReason,"K. Bystrom and B. Kozinsky, Phys. Rev. B 110, 075130 (2024)");
+			}
+			else
+			{
+				logPrintf("Initialized CIDER26XCSURFSCI full XC via CiderPress (no additional PBE terms).\n");
+				Citations::add(citeReason, "M.S. Abdallah, Z. Jin, B. Kozinsky and K. Bystrom, arXiv:2608.21525 (2026)");
+			}
+			logPrintf("PAW datasets use CiderPress PASDW nonlocal reconstruction and atomic XC adjoints.\n");
+			break;
+		}
+#endif
 		#ifdef LIBXC_ENABLED
 		case ExCorrLibXC:
 		{	if(xcExcorr)
@@ -551,7 +577,15 @@ void ExCorr::setup(const Everything& everything)
 
 
 string ExCorr::getName() const
-{	return xcName;
+{
+#ifdef CIDER_ENABLED
+	if(exCorrType==ExCorrCIDER23X_NL_MGGA_DTR)
+	{
+		char mixing[64]; snprintf(mixing,sizeof(mixing)," %.17g",ciderXmix);
+		return xcName+mixing;
+	}
+#endif
+	return xcName;
 }
 
 double ExCorr::exxFactor() const
@@ -562,8 +596,17 @@ double ExCorr::exxRange() const
 {	return exxOmega;
 }
 
+bool ExCorr::requiresUnsymmetrizedFields() const
+{
+	return usesCider();
+}
+
 bool ExCorr::needsKEdensity() const
-{	for(auto func: functionals->internal)
+{
+#ifdef CIDER_ENABLED
+	if(cider) return true;
+#endif
+	for(auto func: functionals->internal)
 		if(func->needsTau())
 			return true;
 	#ifdef LIBXC_ENABLED
@@ -631,6 +674,20 @@ double ExCorr::operator()(const ScalarFieldArray& n, ScalarFieldArray* Vxc, Incl
 	const int sigmaCount = 2*nCount-1;
 	const GridInfo& gInfo = n[0]->gInfo;
 	
+#ifdef CIDER_ENABLED
+	if(cider)
+	{
+		if(nInCount == 4) die("CIDER does not support noncollinear spin densities.\n");
+		if(includeTXC.X != includeTXC.C) die("The CIDER interface requires joint exchange-correlation evaluation.\n");
+		for(const auto& species: e->iInfo.species)
+			if(!species->isPAW() && species->isUltrasoft())
+				die("CIDER supports norm-conserving and native PAW datasets; ultrasoft augmentation is not implemented.\n");
+	}
+	const bool includeCider = cider && includeTXC.X && includeTXC.C;
+#else
+	const bool includeCider = false;
+#endif
+
 	//------- Prepare inputs, allocate outputs -------
 	
 	//Energy density per volume:
@@ -643,7 +700,7 @@ double ExCorr::operator()(const ScalarFieldArray& n, ScalarFieldArray* Vxc, Incl
 	if(needGradients) nullToZero(E_n, gInfo);
 	
 	//Check for GGAs and meta GGAs:
-	bool needsSigma = false, needsTau=false, needsLap=false;
+	bool needsSigma = includeCider, needsTau=includeCider, needsLap=false;
 	for(auto func: functionals->internal)
 		if(shouldInclude(func, includeTXC))
 		{	needsSigma |= func->needsSigma();
@@ -810,8 +867,19 @@ double ExCorr::operator()(const ScalarFieldArray& n, ScalarFieldArray* Vxc, Incl
 				E->dataPref(), dataPref(E_n), dataPref(E_sigma), dataPref(E_lap), dataPref(E_tau));
 	watchFunc.stop();
 	
+#ifdef CIDER_ENABLED
+	matrix3<> ciderStress;
+	double ciderAtomicEnergy=0.;
+	if(includeCider)
+		ciderAtomicEnergy=cider->evaluate(*e, nCapped, sigma, tau, E, E_n, E_sigma, E_tau, Exc_RRT ? &ciderStress : nullptr);
+#endif
+
 	//Cleanup unneeded derived quantities (free memory before starting communications and gradient propagation)
-	double Exc = integral(E); E = 0; //note Exc accumulated over processes below in communication block
+	double Exc = integral(E);
+#ifdef CIDER_ENABLED
+	Exc += ciderAtomicEnergy;
+#endif
+	E = 0; //note Exc accumulated over processes below in communication block
 	nCapped.clear();
 	sigma.clear();
 	lap.clear();
@@ -824,6 +892,13 @@ double ExCorr::operator()(const ScalarFieldArray& n, ScalarFieldArray* Vxc, Incl
 	for(ScalarField& x: E_sigma) if(x) x->allReduceData(mpiWorld, MPIUtil::ReduceSum);
 	for(ScalarField& x: E_lap) if(x) x->allReduceData(mpiWorld, MPIUtil::ReduceSum);
 	for(ScalarField& x: E_tau) if(x) x->allReduceData(mpiWorld, MPIUtil::ReduceSum);
+#ifdef CIDER_ENABLED
+	if(includeCider && Exc_RRT)
+	{
+		mpiWorld->allReduce(ciderStress, MPIUtil::ReduceSum);
+		*Exc_RRT += ciderStress;
+	}
+#endif
 	watchComm.stop();
 
 	//--------------- Gradient propagation ---------------------
@@ -953,6 +1028,10 @@ inline void sigmaDerivativeSamples(size_t start, size_t stop, const double* n,
 
 void ExCorr::getSecondDerivatives(const ScalarField& n, ScalarField& e_nn, ScalarField& e_sigma, ScalarField& e_nsigma, ScalarField& e_sigmasigma, double nCut, ScalarField* sigma_alt) const
 {
+#ifdef CIDER_ENABLED
+	if(cider) die("CIDER response kernels/DFPT are not implemented.\n");
+#endif
+
 	//Check for GGAs and meta GGAs:
 	bool needsSigma = false, needsTau=false, needsLap=false;
 	for(auto func: functionals->internal)
@@ -1065,6 +1144,10 @@ void spinDerivativeDenominators(size_t start, size_t stop, const double* n,
 void ExCorr::getSpinSecondDerivatives(const ScalarField& n, const ScalarField& sigma,
 	ScalarField& e_mm, ScalarField& e_mu, ScalarField& e_uu, ScalarField& e_v, double nCut) const
 {
+#ifdef CIDER_ENABLED
+	if(cider) die("CIDER response kernels/DFPT are not implemented.\n");
+#endif
+
 	bool needsSigma=false, needsTau=false, needsLap=false;
 	for(auto func: functionals->internal) if(!func->hasKinetic()) {
 		needsSigma |= func->needsSigma(); needsTau |= func->needsTau(); needsLap |= func->needsLap();
@@ -1131,7 +1214,11 @@ void ExCorr::getSpinSecondDerivatives(const ScalarField& n, const ScalarField& s
 }
 
 bool ExCorr::needFiniteDifference_dVxc() const
-{	bool needsTau=false, needsLap=false;
+{
+#ifdef CIDER_ENABLED
+	if(cider) return true;
+#endif
+	bool needsTau=false, needsLap=false;
 	for(auto func: functionals->internal)
 		if(shouldInclude(func, false))
 		{	needsLap |= func->needsLap();
@@ -1143,6 +1230,10 @@ bool ExCorr::needFiniteDifference_dVxc() const
 void ExCorr::get_dVxc(const ScalarFieldArray& n, ScalarFieldArray* dVxc, IncludeTXC includeTXC,
 		const ScalarFieldArray* tauPtr, ScalarFieldArray* Vtau, const ScalarFieldArray& dn) const
 {
+#ifdef CIDER_ENABLED
+	if(cider) die("CIDER response kernels/DFPT are not implemented.\n");
+#endif
+
 	const int nInCount = n.size(); assert(nInCount==1 || nInCount==2 || nInCount==4);
 	const int nCount = std::min(nInCount, 2); //Number of spin-densities used in the parametrization of the functional
 	const int sigmaCount = 2*nCount-1;
@@ -1206,15 +1297,24 @@ void ExCorr::get_dVxc(const ScalarFieldArray& n, ScalarFieldArray* dVxc, Include
 }
 
 
+bool ExCorr::usesCider() const
+{
+#ifdef CIDER_ENABLED
+	return exCorrType == ExCorrCIDER26XCSURFSCI || exCorrType == ExCorrCIDER23X_NL_MGGA_DTR;
+#else
+	return false;
+#endif
+}
+
 bool ExCorr::supportsPAW() const
 {
-	return exCorrType==ExCorrGGA_PBE && kineticType==KineticNone && !orbitalDep && !exxFactor();
+	return (exCorrType==ExCorrGGA_PBE || usesCider()) && kineticType==KineticNone && !orbitalDep && !exxFactor();
 }
 
 void ExCorr::evaluatePAW(int count, const double* n, const double* sigma,
 	double* energy, double* dn, double* dsigma) const
 {
-	if(!supportsPAW()) die("PAW one-center XC requires the internal PBE functional.\n");
+	if(exCorrType!=ExCorrGGA_PBE) die("Local PAW quadrature requires the internal PBE functional.\n");
 	std::fill(energy, energy+count, 0.);
 	std::fill(dn, dn+count, 0.);
 	std::fill(dsigma, dsigma+count, 0.);

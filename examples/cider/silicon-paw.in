@@ -1,0 +1,15 @@
+# Native PAW/PASDW CIDER26XCSURFSCI. See README.md for validation and limits.
+ion-species CIDER/$ID_PBE.xml
+lattice Face-Centered Cubic 10.26
+ion Si 0 0 0 1
+ion Si 0.25 0.25 0.25 1
+
+elec-ex-corr CIDER26XCSURFSCI
+elec-cutoff 12 100
+kpoint-folding 2 2 2
+elec-n-bands 6
+elec-smearing Fermi 0.001
+electronic-SCF nIterations 100 energyDiffThreshold 1e-9 residualThreshold 1e-7
+
+dump-name silicon-paw.$VAR
+dump End State Ecomponents Forces

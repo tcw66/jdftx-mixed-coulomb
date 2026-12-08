@@ -84,6 +84,8 @@ public:
 	std::shared_ptr<struct PAW> paw; //!< PAW radial data and current on-site density matrices
 	//! PAW density-matrix energy, reconstruction, and physical operator corrections.
 	double pawEnergyAndPotential(const ExCorr&);
+	ScalarField pawCompensationDensity() const; //!< electronic compensation charge, from current PAW matrices
+	void pawSubtractCompensationXC(const ScalarFieldArray& Vxc); //!< remove smooth compensation XC coupling
 	void pawSymmetrizeDensity();
 	void pawAccumulateDensity(const QuantumNumber&, const diagMatrix&, const matrix&);
 	ColumnBundle pawReconstruct(const ColumnBundle&, const Basis&) const;

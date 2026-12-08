@@ -32,6 +32,21 @@ along with JDFTx.  If not, see <http://www.gnu.org/licenses/>.
 
 void Everything::setup()
 {
+	bool ciderPAW = exCorr.usesCider();
+	bool hasAtoms = false;
+	for(const auto& sp:iInfo.species) if(!sp->atpos.empty())
+	{
+		hasAtoms = true;
+		ciderPAW &= sp->getPSPFormat()==SpeciesInfo::PAWxml;
+	}
+	ciderPAW &= hasAtoms;
+	// The PAW path projects complete XC inputs and their adjoints consistently.
+	// The norm-conserving Fourier-gradient/stress path retains its existing guard.
+	if(exCorr.requiresUnsymmetrizedFields() && !ciderPAW)
+	{
+		logPrintf("CIDER: disabling spatial symmetry reduction and field symmetrization for consistent grid derivatives.\n");
+		symm.mode = SymmetriesNone;
+	}
 	if(berryPhase)
 	{	berryPhase->ready = false; // do not apply stale Berry links during orbital initialization
 		logPrintf("berry-phase-field: disabling space-group and k-inversion reduction for coupled occupied k points.\n");
@@ -49,6 +64,7 @@ void Everything::setup()
 	gInfo.Gmax = sqrt(2*cntrl.Ecut); //Ecut = 0.5 Gmax^2
 	gInfo.GmaxRho = sqrt(2*cntrl.EcutRho); //Ecut = 0.5 Gmax^2
 	gInfo.initialize(false, vibrations ? symmUnperturbed.getMatrices() : symm.getMatrices());
+	if(ciderPAW) symm.restrictToGridTranslations();
 	if(cntrl.EcutRho && cntrl.EcutRho>4*cntrl.Ecut)
 	{	gInfoWfns = std::make_shared<GridInfo>();
 		gInfoWfns->R = gInfo.R;
@@ -238,4 +254,3 @@ void Everything::updateSupercell(bool force)
 		coulombParams.supercell = std::make_shared<Supercell>(gInfo, kmeshReduced, symm.getMatrices(), symm.getKpointInvertList());
 	}
 }
-

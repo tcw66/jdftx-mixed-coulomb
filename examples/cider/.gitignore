@@ -1,0 +1,7 @@
+*.out
+*.wfns
+*.fillings
+*.eigenvals
+*.force
+*.stress
+*.Ecomponents

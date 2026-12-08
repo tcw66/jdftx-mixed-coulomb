@@ -11,9 +11,13 @@ This version of [JDFTx](https://github.com/shankar1729/jdftx) provides:
   solver, symmetry and cache optimizations.
 - Occupied-state Berry-phase bulk polarization and self-consistent finite-field
   dielectric tensors, with ionic and unit-cell relaxation.
-- Experimental native JTH PAW-XML support for unpolarized PBE with ionic forces,
+- Experimental native GPAW/JTH PAW-XML support for unpolarized PBE with ionic forces,
   including all-electron valence reconstruction and Wannier matrix elements.
   See the [PAW guide and examples](examples/paw/README.md).
+- Experimental `CIDER26XCSURFSCI` full XC and `CIDER23X_NL_MGGA_DTR`
+  exchange/PBE mixtures, with CiderPress PAW/PASDW reconstruction, a norm-conserving
+  interface, and CPU, MPI, and CUDA execution.
+  See the [CIDER build, scope, and validation guide](examples/cider/README.md).
 - CPU and CUDA executables in one shared build directory.
 - Truncated density-convolution Wannier localization for entangled bands and
   hard center constraints on all or selected trial-orbital positions.
@@ -92,7 +96,7 @@ launching a program or choosing MPI ranks remains a separate shell operation.
 ## Build
 
 Install the normal JDFTx dependencies: C++ compiler, CMake, GSL, FFTW, libxml2,
-BLAS/LAPACK and MPI. The supplied shared-build presets also require CUDA 12
+BLAS/LAPACK, MPI, and Python 3.10 or newer. The supplied shared-build presets also require CUDA 12
 at `/usr/local/cuda-12` and select CUDA architecture 89 for the RTX 4090s in
 this workspace. Adjust the CUDA toolkit path and architecture for other
 machines.
@@ -108,7 +112,12 @@ cmake --build build --parallel 4 --target \
 Alternatively, run `cmake --preset unified` and
 `cmake --build --preset unified` from `jdftx/`. The `cpu` and `gpu` presets
 select subsets of targets in the same CUDA-enabled configuration. Release
-mode and MPI are enabled; profiling is disabled.
+mode, MPI, and CiderPress support are enabled; profiling is disabled.
+The CIDER evaluator defaults to `.venv-cider/bin/python` in this checkout when
+that environment exists. Set `-DCiderPython=/path/to/python` to select another
+compatible environment; the required dependencies are described in the
+[CIDER guide](examples/cider/README.md). `-DEnableCider=OFF` disables this
+interface for a build that does not need CiderPress.
 
 The shared `build/` contains `jdftx`, `wannier`, `phonon` and their `_gpu`
 versions. Source `default-env.sh` from the repository root to select them.
@@ -139,7 +148,7 @@ Use that directory instead of `build` in the commands below. Provide
 pseudopotentials through JDFTx's normal search paths or `JDFTX_PSEUDO_DIR`.
 
 Executable targets and the CPU/GPU/unified presets automatically prepare the
-bundled SG15/GBRV library in `build/pseudopotentials`. Preparation is incremental;
+bundled SG15/GBRV/CIDER library in `build/pseudopotentials`. Preparation is incremental;
 unchanged archives are not extracted again. Native inputs can therefore use:
 
 ```text
@@ -155,6 +164,18 @@ input files; quote or use a quoted here-document when generating them in a shell
 `/path/to/pseudopotentials` containing `SG15/`. It does not replace the native
 current-directory/build/install search paths. Installed builds include these
 libraries under `share/jdftx/pseudopotentials`.
+
+For native CiderPress PAW calculations, use the bundled GPAW PBE dataset set:
+
+```text
+ion-species CIDER/$ID_PBE.xml
+```
+
+`CIDER` contains 101 unmodified XML datasets (83 elements) from `gpaw-data 1.0.1`,
+with GPLv3+ license, provenance, and SHA-256 manifest included in the library.
+The default Ag dataset has 17 valence electrons; the 11-electron alternative is
+`CIDER/Ag_PBE_11.xml`. These are PBE atomic datasets used with CiderPress.
+See the [CIDER guide](examples/cider/README.md) for models and validation limits.
 
 Python 3 is needed for utility wrappers and regression scripts; band and
 phonon plotting dependencies are listed with their workflows.

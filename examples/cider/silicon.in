@@ -1,0 +1,16 @@
+# Experimental norm-conserving CIDER grid interface; see README.md.
+# Run from this directory with ../../build-cider/jdftx -i silicon.in -o silicon.out
+ion-species ../../build-cider/pseudopotentials/SG15/Si_ONCV_PBE.upf
+lattice Face-Centered Cubic 10.26
+ion Si 0 0 0 1
+ion Si 0.25 0.25 0.25 1
+
+elec-ex-corr CIDER26XCSURFSCI
+elec-cutoff 12
+kpoint-folding 2 2 2
+elec-n-bands 6
+elec-smearing Fermi 0.001
+electronic-SCF nIterations 100 energyDiffThreshold 1e-8 residualThreshold 1e-7
+
+dump-name silicon.$VAR
+dump End State Ecomponents Forces Stress

@@ -402,3 +402,58 @@ void SpeciesInfo::QijIndex::sortIndices()
 	{	std::swap(p1,p2);
 	}
 }
+
+// CIDER's smooth XC density excludes PAW compensation charges. Construct
+// them from the current (possibly SCF-mixed) physical on-site density matrix,
+// rather than from nAug, which belongs to the latest orbital evaluation.
+ScalarField SpeciesInfo::pawCompensationDensity() const
+{
+	if(!paw || atpos.empty()) return ScalarField();
+	const GridInfo& g = e->gInfo;
+	const int nlm = (2*paw->lMax+1)*(2*paw->lMax+1);
+	const int ncHalf = (Qradial.cbegin()->second.nCoeff+1)/2, nc = 2*ncHalf;
+	matrix coefficients = zeroes(Qradial.size(), atpos.size()*nlm);
+	for(size_t a=0; a<atpos.size(); a++)
+		for(const auto& pair: paw->pairs)
+		{
+			const auto& ci=paw->channels[pair.i]; const auto& cj=paw->channels[pair.j];
+			const auto& si=paw->states[ci.state]; const auto& sj=paw->states[cj.state];
+			QijIndex key={ci.l,si.p,cj.l,sj.p,int(sqrt(double(pair.lm)))};
+			auto radial=Qradial.find(key);
+			if(radial==Qradial.end()) die("PAW compensation radial channel is missing.\n");
+			double value=pair.gaunt*paw->rho[a](pair.i,pair.j).real()*(pair.i==pair.j ? 1. : 2.)/g.detR;
+			coefficients.data()[coefficients.index(radial->first.index,a*nlm+pair.lm)] += value;
+		}
+	matrix radial=QradialMat*coefficients;
+	const double* ptr=(const double*)radial.dataPref();
+	ScalarFieldTilde out; nullToZero(out,g);
+	for(size_t a=0; a<atpos.size(); a++)
+		callPref(nAugment)(nlm,g.S,g.G,g.iGstart,g.iGstop,nc,1./g.dGradial,
+			ptr+nc*nlm*a,atpos[a],out->dataPref(),nullptr);
+	out->allReduceData(mpiWorld,MPIUtil::ReduceSum);
+	return I(out);
+}
+
+void SpeciesInfo::pawSubtractCompensationXC(const ScalarFieldArray& Vxc)
+{
+	if(!paw || atpos.empty()) return;
+	const GridInfo& g=e->gInfo;
+	matrix saved=E_nAug;
+	ScalarFieldArray weighted(Vxc.size());
+	for(size_t s=0;s<Vxc.size();s++) weighted[s]=g.dV*Vxc[s];
+	augmentDensityGridGrad(weighted);
+	const int nlm=(2*paw->lMax+1)*(2*paw->lMax+1);
+	for(size_t a=0;a<atpos.size();a++)
+		for(const auto& pair:paw->pairs)
+		{
+			const auto& ci=paw->channels[pair.i]; const auto& cj=paw->channels[pair.j];
+			const auto& si=paw->states[ci.state]; const auto& sj=paw->states[cj.state];
+			QijIndex key={ci.l,si.p,cj.l,sj.p,int(sqrt(double(pair.lm)))};
+			auto radial=Qradial.find(key);
+			if(radial==Qradial.end()) die("PAW compensation radial channel is missing.\n");
+			double value=pair.gaunt*E_nAug(radial->first.index,a*nlm+pair.lm).real()/g.detR;
+			paw->ciderPotential[a].data()[paw->ciderPotential[a].index(pair.i,pair.j)]-=value;
+			if(pair.i!=pair.j) paw->ciderPotential[a].data()[paw->ciderPotential[a].index(pair.j,pair.i)]-=value;
+		}
+	E_nAug=saved;
+}

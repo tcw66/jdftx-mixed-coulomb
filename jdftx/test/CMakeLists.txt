@@ -506,6 +506,12 @@ endif()
 add_executable(checkPAWData paw/checkPAWData.cpp)
 target_link_libraries(checkPAWData jdftxlib)
 set_JDFTx_flags(checkPAWData OFF)
+if(Python3_Interpreter_FOUND)
+ add_test(NAME ciderPAWLibrary COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/paw/checkCiderPAWLibrary.py $<TARGET_FILE:checkPAWData>
+  ${CMAKE_BINARY_DIR}/pseudopotentials/CIDER)
+ set_tests_properties(ciderPAWLibrary PROPERTIES TIMEOUT 180)
+endif()
 add_executable(checkPAW paw/checkPAW.cpp)
 target_link_libraries(checkPAW jdftxlib)
 set_JDFTx_flags(checkPAW OFF)
@@ -597,6 +603,8 @@ if(Python3_Interpreter_FOUND AND EXISTS "${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml")
   if(EnableMPI)
    set(PAW_WANNIER_MPI_ARGS ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG})
   endif()
+  add_test(NAME pawXSF COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/paw/checkPAWXSF.py)
+  set_tests_properties(pawXSF PROPERTIES TIMEOUT 60)
   add_test(NAME pawWannierAE COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/paw/checkPAWWannier.py
    $<TARGET_FILE:jdftx> $<TARGET_FILE:wannier> "${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml" ${PAW_WANNIER_MPI_ARGS})
   set_tests_properties(pawWannierAE PROPERTIES TIMEOUT 300)
@@ -612,4 +620,177 @@ if(Python3_Interpreter_FOUND AND EXISTS "${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml")
    -i ${CMAKE_CURRENT_BINARY_DIR}/paw.in -o ${CMAKE_CURRENT_BINARY_DIR}/paw-mpi.out)
   set_tests_properties(pawHamiltonianMPI PROPERTIES TIMEOUT 180 ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
  endif()
+endif()
+
+# CiderPress integration: full grid adjoints and explicit nonlocal stress.
+if(EnableCider)
+ add_test(NAME ciderPAWLibraryInput COMMAND ${CiderPython}
+  ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_library_input.py $<TARGET_FILE:jdftx>)
+ set_tests_properties(ciderPAWLibraryInput PROPERTIES TIMEOUT 180
+  ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+ if(EnableCUDA)
+  add_test(NAME ciderPAWLibraryInputGPU COMMAND ${CiderPython}
+   ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_library_input.py $<TARGET_FILE:jdftx_gpu>)
+  set_tests_properties(ciderPAWLibraryInputGPU PROPERTIES TIMEOUT 180 RESOURCE_LOCK jdftx_gpu
+   ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+ endif()
+	add_executable(checkCider cider/checkCider.cpp)
+	target_link_libraries(checkCider jdftxlib)
+	set_JDFTx_flags(checkCider OFF)
+	add_test(NAME ciderGrid COMMAND checkCider)
+	add_test(NAME ciderUpstreamAdjoints COMMAND ${CiderPython}
+		${CMAKE_CURRENT_SOURCE_DIR}/cider/check_cider.py ${CMAKE_BINARY_DIR}/cider_worker.py)
+	add_test(NAME ciderDTRComposition COMMAND ${CiderPython}
+		${CMAKE_CURRENT_SOURCE_DIR}/cider/check_dtr_composition.py ${CMAKE_BINARY_DIR}/cider_worker.py)
+	add_test(NAME ciderDTRAdjoints COMMAND ${CiderPython}
+		${CMAKE_CURRENT_SOURCE_DIR}/cider/check_cider.py ${CMAKE_BINARY_DIR}/cider_worker.py CIDER23X_NL_MGGA_DTR 0.30)
+	set_tests_properties(ciderDTRComposition ciderDTRAdjoints PROPERTIES TIMEOUT 180
+		ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+	set_tests_properties(ciderGrid ciderUpstreamAdjoints PROPERTIES TIMEOUT 180
+		ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+	if(EnableMPI)
+		add_test(NAME ciderGridMPI COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+			${MPIEXEC_PREFLAGS} $<TARGET_FILE:checkCider> ${MPIEXEC_POSTFLAGS})
+		set_tests_properties(ciderGridMPI PROPERTIES TIMEOUT 180
+			ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+	endif()
+endif()
+
+# Exchange-only DTR models share the complete PAW/PASDW path, with explicit
+# PBE exchange/correlation mixing performed by the upstream CiderPress kernel.
+if(EnableCider AND EXISTS "${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml")
+    add_test(NAME ciderDTRInput COMMAND ${CiderPython}
+        ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_dtr_input.py $<TARGET_FILE:jdftx>
+        ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml)
+    set_tests_properties(ciderDTRInput PROPERTIES TIMEOUT 60
+        ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+    foreach(DTR_PERCENT 25 30)
+        foreach(DTR_GEOMETRY frozen slab)
+            add_test(NAME ciderDTRPAWReference${DTR_PERCENT}${DTR_GEOMETRY} COMMAND ${CiderPython}
+                ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_pasdw.py ${CMAKE_BINARY_DIR}/cider_worker.py
+                ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml ${DTR_GEOMETRY} CIDER23X_NL_MGGA_DTR 0.${DTR_PERCENT})
+            set_tests_properties(ciderDTRPAWReference${DTR_PERCENT}${DTR_GEOMETRY} PROPERTIES TIMEOUT 180
+                ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+        endforeach()
+    endforeach()
+    set(CIDER_DTR_INPUT ${CMAKE_CURRENT_BINARY_DIR}/cider-dtr-paw.in)
+    file(WRITE ${CIDER_DTR_INPUT}
+        "ion-species ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml\nlattice Face-Centered Cubic 10.26\nion Si .013 .021 .007 1\nion Si .25 .25 .25 1\nelec-ex-corr CIDER23X_NL_MGGA_DTR 0.30\nelec-cutoff 8 100\nelec-n-bands 6\nelec-smearing Fermi .001\nelectronic-scf nIterations 0\n")
+    foreach(DTR_CHECK Hamiltonian Forces)
+        if(DTR_CHECK STREQUAL "Hamiltonian")
+            set(DTR_CHECK_TARGET checkPAW)
+        else()
+            set(DTR_CHECK_TARGET checkPAWForces)
+        endif()
+        add_test(NAME ciderDTRPAW${DTR_CHECK} COMMAND ${DTR_CHECK_TARGET} -i ${CIDER_DTR_INPUT}
+            -o ${CMAKE_CURRENT_BINARY_DIR}/cider-dtr-${DTR_CHECK}.out)
+        set_tests_properties(ciderDTRPAW${DTR_CHECK} PROPERTIES TIMEOUT 180
+            ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+        if(EnableMPI)
+            add_test(NAME ciderDTRPAW${DTR_CHECK}MPI COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${DTR_CHECK_TARGET}> ${MPIEXEC_POSTFLAGS}
+                -i ${CIDER_DTR_INPUT} -o ${CMAKE_CURRENT_BINARY_DIR}/cider-dtr-${DTR_CHECK}-mpi.out)
+            set_tests_properties(ciderDTRPAW${DTR_CHECK}MPI PROPERTIES TIMEOUT 180
+                ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+        endif()
+        if(EnableCUDA)
+            add_test(NAME ciderDTRPAW${DTR_CHECK}GPU COMMAND ${DTR_CHECK_TARGET}_gpu -i ${CIDER_DTR_INPUT}
+                -o ${CMAKE_CURRENT_BINARY_DIR}/cider-dtr-${DTR_CHECK}-gpu.out)
+            set_tests_properties(ciderDTRPAW${DTR_CHECK}GPU PROPERTIES TIMEOUT 180 RESOURCE_LOCK jdftx_gpu
+                ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+        endif()
+    endforeach()
+endif()
+if(EnableCider)
+    foreach(DTR_PERCENT 25 30)
+        add_test(NAME ciderDTRSiliconReference${DTR_PERCENT} COMMAND ${CiderPython}
+            ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_paw_scf.py $<TARGET_FILE:jdftx>
+            ${CMAKE_BINARY_DIR}/cider_worker.py ${CMAKE_CURRENT_BINARY_DIR}/cider-dtr-silicon-reference-${DTR_PERCENT}
+            CIDER23X_NL_MGGA_DTR 0.${DTR_PERCENT})
+        set_tests_properties(ciderDTRSiliconReference${DTR_PERCENT} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+            ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+    endforeach()
+endif()
+if(EnableCider)
+	find_file(CIDER_SI_PSEUDO Si_ONCV_PBE.upf PATHS
+		${CMAKE_BINARY_DIR}/pseudopotentials/SG15 ${CMAKE_SOURCE_DIR}/../build/pseudopotentials/SG15
+		"$ENV{JDFTX_PSEUDO_DIR}/SG15")
+	if(CIDER_SI_PSEUDO)
+		add_test(NAME ciderSCFForces COMMAND ${CiderPython}
+			${CMAKE_CURRENT_SOURCE_DIR}/cider/check_scf.py $<TARGET_FILE:jdftx>
+			${CIDER_SI_PSEUDO} ${CMAKE_CURRENT_BINARY_DIR}/cider-scf-regression)
+		set_tests_properties(ciderSCFForces PROPERTIES TIMEOUT 240
+			ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+	endif()
+endif()
+
+# CiderPress production PAW/PASDW reconstruction, including native derivatives.
+if(EnableCider AND EXISTS "${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml")
+    set(CIDER_PAW_INPUT ${CMAKE_CURRENT_BINARY_DIR}/cider-paw.in)
+    file(WRITE ${CIDER_PAW_INPUT}
+        "ion-species ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml\nlattice Face-Centered Cubic 10.26\nion Si .013 .021 .007 1\nion Si .25 .25 .25 1\nelec-ex-corr CIDER26XCSURFSCI\nelec-cutoff 8 100\nelec-n-bands 6\nelec-smearing Fermi .001\nelectronic-scf nIterations 0\n")
+    set(CIDER_PAW_SYMMETRY_INPUT ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-symmetry-hamiltonian.in)
+    file(WRITE ${CIDER_PAW_SYMMETRY_INPUT}
+        "ion-species ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml\nlattice Face-Centered Cubic 10.26\nion Si 0 0 0 1\nion Si .25 .25 .25 1\nelec-ex-corr CIDER26XCSURFSCI\nelec-cutoff 8 100\nkpoint-folding 2 2 2\nelec-n-bands 6\nelec-smearing Fermi .001\nelectronic-scf nIterations 0\n")
+    add_test(NAME ciderPAWSymmetryHamiltonian COMMAND checkPAW -i ${CIDER_PAW_SYMMETRY_INPUT}
+        -o ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-symmetry-hamiltonian.out)
+    set_tests_properties(ciderPAWSymmetryHamiltonian PROPERTIES TIMEOUT 180
+        ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+    add_test(NAME ciderPAWReference COMMAND ${CiderPython}
+        ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_pasdw.py ${CMAKE_BINARY_DIR}/cider_worker.py
+        ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml)
+    add_test(NAME ciderPAWSurfaceReference COMMAND ${CiderPython}
+        ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_pasdw.py ${CMAKE_BINARY_DIR}/cider_worker.py
+        ${PAW_JTH_DIR}/Si.GGA_PBE-JTH.xml slab)
+    set_tests_properties(ciderPAWSurfaceReference PROPERTIES TIMEOUT 180
+        ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+    add_test(NAME ciderPAWHamiltonian COMMAND checkPAW -i ${CIDER_PAW_INPUT}
+        -o ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-hamiltonian.out)
+    add_test(NAME ciderPAWForces COMMAND checkPAWForces -i ${CIDER_PAW_INPUT}
+        -o ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-forces.out)
+    set_tests_properties(ciderPAWReference ciderPAWHamiltonian ciderPAWForces PROPERTIES
+        TIMEOUT 180 ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+    if(EnableMPI)
+        foreach(CIDER_CHECK Hamiltonian Forces)
+            if(CIDER_CHECK STREQUAL "Hamiltonian")
+                set(CIDER_CHECK_TARGET checkPAW)
+            else()
+                set(CIDER_CHECK_TARGET checkPAWForces)
+            endif()
+            add_test(NAME ciderPAW${CIDER_CHECK}MPI COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${CIDER_CHECK_TARGET}> ${MPIEXEC_POSTFLAGS}
+                -i ${CIDER_PAW_INPUT} -o ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-${CIDER_CHECK}-mpi.out)
+            set_tests_properties(ciderPAW${CIDER_CHECK}MPI PROPERTIES TIMEOUT 180
+                ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+        endforeach()
+    endif()
+    if(EnableCUDA)
+        add_test(NAME ciderPAWHamiltonianGPU COMMAND checkPAW_gpu -i ${CIDER_PAW_INPUT}
+            -o ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-hamiltonian-gpu.out)
+        add_test(NAME ciderPAWForcesGPU COMMAND checkPAWForces_gpu -i ${CIDER_PAW_INPUT}
+            -o ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-forces-gpu.out)
+        set_tests_properties(ciderPAWHamiltonianGPU ciderPAWForcesGPU PROPERTIES TIMEOUT 180
+            RESOURCE_LOCK jdftx_gpu ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+    endif()
+endif()
+if(EnableCider)
+    add_test(NAME ciderPAWSiliconReference COMMAND ${CiderPython}
+        ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_paw_scf.py $<TARGET_FILE:jdftx>
+        ${CMAKE_BINARY_DIR}/cider_worker.py ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-silicon-reference)
+    set_tests_properties(ciderPAWSiliconReference PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+        ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+endif()
+if(EnableCider)
+    add_test(NAME ciderPAWGPAWDataset COMMAND ${CiderPython}
+        ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_gpaw_dataset.py ${CMAKE_BINARY_DIR}/cider_worker.py
+        $<TARGET_FILE:checkPAWData> $<TARGET_FILE:checkPAW>)
+    set_tests_properties(ciderPAWGPAWDataset PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+endif()
+if(EnableCider)
+    add_test(NAME ciderPAWSymmetry COMMAND ${CiderPython}
+        ${CMAKE_CURRENT_SOURCE_DIR}/cider/check_paw_symmetry.py $<TARGET_FILE:jdftx>
+        ${CMAKE_BINARY_DIR}/cider_worker.py ${CMAKE_CURRENT_BINARY_DIR}/cider-paw-symmetry)
+    set_tests_properties(ciderPAWSymmetry PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+        ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
 endif()

@@ -177,6 +177,56 @@ python ../../jdftx/scripts/read_paw_wannier.py results/Si-AE --orbital 0 \
 
 The NPZ contains `psi[x,y,z]` in the supercell, including any supercell Bloch phase, together with the lattice, orbital index, and cutoff. Frozen-core orbitals are not included.
 
+## Trial projections and complex Wannier gauges
+
+PAW trial projections use `C† S g`, and projection-based selection uses the
+trial Gram matrix `g† S g`. Here `S` includes the analytic AE-minus-PS on-site
+overlap correction. Atomic trials are the occupied pseudo partial waves from
+the XML dataset. `wannier-minimize fdTest yes` additionally audits the actual
+projections and Gram matrices against a separate radial PAW overlap assembly;
+the log reports the maximum errors and the augmentation fraction.
+
+Hard center constraints do not impose a real or time-reversal-paired Wannier
+gauge. A small center residual therefore does not guarantee small imaginary
+matrix elements. If a legacy real-only matrix dump would discard a relative
+imaginary norm greater than `1e-4`, the writer warns and also saves a full
+complex companion, for example `mlwfHcomplex` or `mlwfPcomplex`. The companion
+uses little-endian complex128 with the same cell/operator/ket/bra ordering as
+the corresponding real file. Use the complex companion with the saved
+rotations when interpolating such a gauge; discarding its imaginary part can
+change the bands substantially. The ordinary real file is retained for legacy
+readers. This safeguard also applies to non-PAW calculations.
+
+## XSF visualization
+
+The standard `createXSF` script supports AE Bloch and Wannier exports with Python 3 and NumPy (Octave is needed only for legacy modes):
+
+```bash
+# Periodic part of AE band 0 at reduced state 0:
+../../jdftx/scripts/createXSF results/Si.out results/Si-AE.xsf \
+  --paw results/Si.paw --state 0 --band 0 --component real
+
+# AE Wannier orbital 0 in its full supercell:
+../../jdftx/scripts/createXSF results/Si-AE.out results/Si-AE.w0.xsf \
+  --paw-wannier results/Si-AE --orbital 0 --component real
+```
+
+Use the output log matching the export geometry. All indices are zero-based.
+`--component` accepts `real` (default), `imag`, `abs`, or `density` (`|psi|^2`).
+No phase removal or normalization is performed; real and imaginary views retain
+signed orbital lobes. For Bloch states, add `--bloch` to include `exp(i k.r)`;
+otherwise the periodic part is written. Wannier exports already include their
+supercell Bloch phase. Boundary planes include the appropriate Bloch phase.
+Values retain atomic units; lattice vectors and atom coordinates are converted
+to angstroms.
+
+Both native reciprocal exports (`AEWfns` / `saveAEWfns yes`) and real-space-only
+exports (`AERealSpaceWfns` / `saveAEWfnsRealSpace yes`) work. Retain their metadata
+and companion files. The AE grid is read from metadata, independently of the
+smooth grid. Wannier structures include all supercell atoms and the centering
+translation used by `mlwfCAE`. AE selectors cannot be combined with legacy
+scalar-field, animation, or frame arguments.
+
 ## Restart and fixed-H calculations
 
 PAW has independent on-site density matrices in addition to the smooth grid density. The SCF mixer includes both. `State`, `ElecDensity`, and `Vscloc` dumps also save a versioned `pawState` text file containing on-site densities and potentials. It validates the lattice, positions, species/channel counts, and the dataset fingerprint when read.

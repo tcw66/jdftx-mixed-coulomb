@@ -426,7 +426,16 @@ void WannierMinimizer::dumpWannierized(const matrix& Htilde, const matrix& phase
 	if(realPartOnly)
 	{	mpiWorld->bcast(nrm2totSq);
 		mpiWorld->bcast(nrm2imSq);
-		logPrintf("done. Relative discarded imaginary part: %le\n", sqrt(nrm2imSq / nrm2totSq));
+		double relativeImaginary = nrm2totSq ? sqrt(nrm2imSq / nrm2totSq) : 0.;
+		logPrintf("done. Relative discarded imaginary part: %le\n", relativeImaginary);
+		if(relativeImaginary>1e-4)
+		{
+			logPrintf("WARNING: %s omits a significant imaginary component. "
+				"A complex Wannier gauge need not give real matrix elements; center feasibility does not ensure a real gauge.\n"
+				"Writing the full matrix as %scomplex (complex128, same ordering as %s). "
+				"Use this file for interpolation in the current gauge.\n",varName.c_str(),varName.c_str(),varName.c_str());
+			dumpWannierized(Htilde, phase, varName+"complex", false, iSpin);
+		}
 	}
 	else
 		logPrintf("done.\n");

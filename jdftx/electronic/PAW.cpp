@@ -190,6 +190,7 @@ PAW::PAW(istream &input)
 	std::ostringstream buffer;
 	buffer << input.rdbuf();
 	std::string xml = buffer.str();
+	sourceXML = xml;
 	uint64_t hash = 14695981039346656037ULL;
 	for (unsigned char c : xml)
 	{
@@ -234,13 +235,16 @@ PAW::PAW(istream &input)
 		throw std::runtime_error("PAW XML: invalid radial grid size");
 	const size_t nr = stop - start + 1;
 	grid = RadialFunctionR(nr);
+	bool rationalGrid = false;
 	if (xmlNode *values = child(radial, "values", false))
 		grid.r = data(values, nr);
 	else
 	{
 		std::string eq = attr(radial, "eq");
 		double a = value(radial, "a", 0., false), d = value(radial, "d", 0., false),
-		       n = value(radial, "n", 0., false);
+		       n = value(radial, "n", 0., false), b = value(radial, "b", 0., false);
+		rationalGrid = eq=="r=a*i/(n-i)" || eq=="r=a*i/(1-b*i)";
+		if(rationalGrid) grid.dr.resize(nr);
 		for (size_t j = 0; j < nr; j++)
 		{
 			double i = start + j;
@@ -251,7 +255,15 @@ PAW::PAW(istream &input)
 			else if (eq == "r=d*i")
 				grid.r[j] = d * i;
 			else if (eq == "r=a*i/(n-i)" && n > i)
+			{
 				grid.r[j] = a * i / (n - i);
+				grid.dr[j] = a*n / pow(n-i, 2);
+			}
+			else if (eq == "r=a*i/(1-b*i)" && 1-b*i > 0.)
+			{
+				grid.r[j] = a * i / (1-b*i);
+				grid.dr[j] = a / pow(1-b*i, 2);
+			}
 			else
 				throw std::runtime_error("PAW XML: unsupported radial grid equation");
 		}
@@ -259,7 +271,10 @@ PAW::PAW(istream &input)
 	for (size_t j = 0; j < nr; j++)
 		if (!std::isfinite(grid.r[j]) || grid.r[j] < 0. || (j && grid.r[j] <= grid.r[j - 1]))
 			throw std::runtime_error("PAW XML: radial grid must be finite and strictly increasing");
-	grid.initWeights();
+	// GPAW's rational mesh uses its analytic dr/di quadrature. In particular,
+	// retain r=0: spline weights divided by r^2 are unsuitable for the 1/r
+	// nuclear and Poisson terms at that endpoint.
+	if(!rationalGrid) grid.initWeights();
 	auto radialData = [&](xmlNode *node)
 	{
 		if (attr(node, "grid") != gridId)
@@ -268,12 +283,16 @@ PAW::PAW(istream &input)
 	};
 	coreAE = radialData(child(top, "ae_core_density"));
 	corePS = radialData(child(top, "pseudo_core_density"));
+	if(auto node = child(top, "ae_core_kinetic_energy_density", false)) coreTauAE = radialData(node);
+	if(auto node = child(top, "pseudo_core_kinetic_energy_density", false)) coreTauPS = radialData(node);
 	zeroPotential = radialData(child(top, "zero_potential"));
 	const double y00 = 1. / sqrt(4 * M_PI);
 	for (size_t j = 0; j < nr; j++)
 	{
 		coreAE[j] *= y00;
 		corePS[j] *= y00;
+		if(!coreTauAE.empty()) coreTauAE[j] *= y00;
+		if(!coreTauPS.empty()) coreTauPS[j] *= y00;
 		zeroPotential[j] *= y00;
 	}
 	xmlNode *valenceStates = child(top, "valence_states");
@@ -386,9 +405,11 @@ PAW::PAW(istream &input)
 			if (states[s].l == l)
 				for (int m = -l; m <= l; m++)
 					channels.push_back({int(s), l, m});
-	// Bessel compensation functions: unit multipole moment, zero value and slope at rc.
+	// Unit-multipole compensation functions; bessel/sinc vanish smoothly at rc.
 	xmlNode *sh = child(top, "shape_function");
 	std::string shapeType = attr(sh, "type");
+	if(shapeType!="bessel" && shapeType!="sinc" && shapeType!="gauss")
+		throw std::runtime_error("PAW XML: unsupported compensation shape (expected bessel, sinc or gauss)");
 	double rc = value(sh, "rc");
 	if (rc <= 0. || rc > radius + 1e-8)
 		throw std::runtime_error("PAW XML: invalid shape radius");
@@ -398,16 +419,15 @@ PAW::PAW(istream &input)
 		double q1 = rootBessel(l, 1), q2 = rootBessel(l, 2);
 		double ratio = l ? -q1 * bessel_jl(l - 1, q1) / (q2 * bessel_jl(l - 1, q2)) : -cos(q1) / cos(q2);
 		for (size_t r = 0; r < nr; r++)
-			if (grid.r[r] < rc)
+			if (shapeType=="gauss" || grid.r[r] < rc)
 			{
 				double x = grid.r[r] / rc;
 				if (shapeType == "bessel")
 					shape[l][r] = bessel_jl(l, q1 * x) + ratio * bessel_jl(l, q2 * x);
 				else if (shapeType == "sinc")
 					shape[l][r] = pow(grid.r[r], l) * pow(bessel_jl(0, M_PI * x), 2);
-				else
-					throw std::runtime_error(
-					    "PAW XML: unsupported compensation shape (expected bessel or sinc)");
+				else // GPAW Gaussian: rc is its width, not a hard support radius.
+					shape[l][r] = pow(grid.r[r], l) * exp(-x*x);
 			}
 		double norm = moment(shape[l], l);
 		if (fabs(norm) < 1e-15)
@@ -637,7 +657,7 @@ double PAW::energyAndPotential(const matrix &density, const ExCorr &xc, matrix &
 	// Nonlinear XC is evaluated on an atom-centered radial/angular quadrature.
 	// Differentiate the discretized energy itself, including radial and tangential
 	// GGA gradients; this avoids an inconsistent finite-difference divergence.
-	for (int side = 0; side < 2; side++)
+	for (int side = 0; !xc.usesCider() && side < 2; side++)
 	{
 		const Multipoles &nLM = side ? ps : ae;
 		double sign = side ? -1. : 1.;

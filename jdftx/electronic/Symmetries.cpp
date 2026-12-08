@@ -65,6 +65,34 @@ void Symmetries::setupMesh()
 	initSymmIndex(); //Initialize the equivalence classes for scalar field symmetrization (using mesh matrices)
 }
 
+void Symmetries::restrictToGridTranslations()
+{
+	std::vector<SpaceGroupOp> compatible;
+	for(const auto& op:sym)
+	{
+		bool commensurate=true;
+		for(int d=0;d<3;d++)
+		{
+			double shift=op.a[d]*e->gInfo.S[d];
+			commensurate &= fabs(shift-round(shift))<1e-8;
+		}
+		if(commensurate) compatible.push_back(op);
+	}
+	if(compatible.size()!=sym.size())
+	{
+		if(mode==SymmetriesManual)
+			die("CIDER PAW requires symmetry translations commensurate with the FFT grid; adjust fftbox or use symmetries automatic.\n");
+		logPrintf("CIDER PAW: retaining %zu of %zu space-group operations with FFT-grid translations.\n",
+			compatible.size(),sym.size());
+		sym=std::move(compatible);
+		for(auto& cache:symSpherical) cache.clear();
+		for(auto& cache:symSpinAngle) cache.clear();
+		initAtomMaps(false);
+	}
+	if(mode!=SymmetriesNone)
+		logPrintf("CIDER PAW: spatial symmetry and time-reversal k-point reduction enabled with %zu operations.\n",sym.size());
+}
+
 //Pack and unpack kpoint map entry to a single 64-bit integer
 inline unsigned long long kmapPack(size_t iSrc, int invert, int iSym)
 {	return (((unsigned long long)iSrc) << 32)

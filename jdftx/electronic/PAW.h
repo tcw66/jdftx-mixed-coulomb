@@ -32,7 +32,10 @@ struct PAW
 	std::vector<Channel> channels;
 	std::vector<Pair> pairs;
 	std::vector<std::vector<double>> shape;
-	std::vector<double> coreAE, corePS, zeroPotential, ionicPotential;
+	std::vector<double> coreAE, corePS, coreTauAE, coreTauPS, zeroPotential, ionicPotential;
+	std::string sourceXML; //!< original dataset for the matched CiderPress PAW setup
+	std::vector<matrix> ciderPotential; //!< full PASDW XC derivative in physical projector basis
+	std::vector<vector3<>> ciderForces; //!< explicit PASDW force on each atom (Cartesian)
 	matrix kinetic;
 	std::string fingerprint; //!< dataset identity for restart validation
 	int atomicNumber = 0, lMax = 0;

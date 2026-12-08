@@ -43,6 +43,7 @@ public:
 	void setup(const Everything& everything); //!< Phase 1: detect symmetry and make atom positions exactly symmetric
 	void setup(const Everything& everything, bool symmetrizeAtoms); //!< Detect symmetry without changing geometry when symmetrizeAtoms is false
 	void setupMesh(); //!< Phase 2 of setup which computes / checks FFTbox and k-mesh dependent symmetries
+	void restrictToGridTranslations(); //!< retain space-group operations whose translations map FFT nodes exactly
 	
 	//! Reduce a k-point mesh (and remember its inversion symmetry property in kpointInvertList)
 	std::vector<QuantumNumber> reduceKmesh(const std::vector<QuantumNumber>& qnums) const;

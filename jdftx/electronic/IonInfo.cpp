@@ -19,6 +19,7 @@ along with JDFTx.  If not, see <http://www.gnu.org/licenses/>.
 -------------------------------------------------------------------*/
 
 #include <electronic/IonInfo.h>
+#include <electronic/PAW.h>
 #include <electronic/Everything.h>
 #include <electronic/BerryPhase.h>
 #include <electronic/DefectCoulomb.h>
@@ -77,6 +78,12 @@ void IonInfo::setup(const Everything &everything)
 	for(auto sp: species)
 	{	nAtomsTot += sp->atpos.size();
 		sp->setup(*e);
+	}
+	if(e->exCorr.usesCider())
+	{
+		bool any=false,all=true;
+		for(const auto& sp:species) if(!sp->atpos.empty()) { any|=sp->isPAW(); all&=sp->isPAW(); }
+		if(any && !all) die("CIDER currently requires all-PAW or all-norm-conserving species; mixed datasets are not supported.\n");
 	}
 	logPrintf("\nInitialized %d species with %d total atoms.\n", int(species.size()), nAtomsTot);
 	if(!nAtomsTot) logPrintf("Warning: no atoms in the calculation.\n");
@@ -311,6 +318,21 @@ double IonInfo::ionicEnergyAndGrad()
 	matrix3<> Enl_RRT, *Enl_RRTptr = computeStress ? &Enl_RRT : 0;
 	if(eInfo.hasU) //Include DFT+U contribution if any:
 		rhoAtom_forces(eVars.F, eVars.C, eVars.U_rhoAtom, forcesNL, Enl_RRTptr);
+	if(e->exCorr.usesCider())
+	{
+		ScalarFieldArray weighted(eVars.Vxc.size());
+		for(size_t s=0;s<weighted.size();s++) weighted[s]=e->gInfo.dV*eVars.Vxc[s];
+		for(size_t isp=0;isp<species.size();isp++) if(species[isp]->paw)
+		{
+			std::vector<vector3<>> compensationForce(species[isp]->atpos.size());
+			species[isp]->augmentDensityGridGrad(weighted,&compensationForce);
+			for(size_t a=0;a<compensationForce.size();a++)
+			{
+				forcesNL[isp][a]-=compensationForce[a];
+				if(mpiWorld->isHead()) forcesNL[isp][a]+=e->gInfo.RT*species[isp]->paw->ciderForces[a];
+			}
+		}
+	}
 	augmentDensityGridGrad(eVars.Vscloc, &forcesNL, Enl_RRTptr);
 	for(int q=eInfo.qStart; q<eInfo.qStop; q++)
 	{	const QuantumNumber& qnum = e->eInfo.qnums[q];

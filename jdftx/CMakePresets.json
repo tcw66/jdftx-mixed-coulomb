@@ -12,6 +12,7 @@
         "EnableMPI": "ON",
         "EnableProfiling": "OFF",
         "EnableCUDA": "ON",
+        "EnableCider": "ON",
         "EnableCuSolver": "OFF",
         "CMAKE_CUDA_COMPILER": "/usr/local/cuda-12/bin/nvcc",
         "CUDAToolkit_ROOT": "/usr/local/cuda-12",

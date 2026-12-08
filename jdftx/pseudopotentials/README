@@ -4,3 +4,8 @@ are created / copied / downloaded in the build directory.
 Input files should not refer to pseudopotentials that may
 exist within this directory in the source tree, and should
 instead use the corresponding files in the build directory.
+
+CIDER-PBE.tgz bundles unmodified GPAW PBE PAW XML from gpaw-data 1.0.1.
+It extracts to CIDER/ with README, LICENSE (GPLv3+), and a SHA-256 manifest.
+Use ion-species CIDER/$ID_PBE.xml through the normal library search paths.
+The optional locally supplied JTH collection uses the separate PAW/ prefix.

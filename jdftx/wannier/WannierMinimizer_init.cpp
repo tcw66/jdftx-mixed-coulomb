@@ -383,6 +383,12 @@ void WannierMinimizer::initRotations(int iSpin)
 		logPrintf("done.\n"); logFlush();
 	}
 	
+	// Independently audit the actual trial projections when derivative checks are requested.
+	// pawOverlap(0) integrates AE-minus-PS radial products, independently of O().
+	bool auditPAW = wannier.minParams.fdTest;
+	for(auto sp: e.iInfo.species) if(sp->atpos.size() && !sp->isPAW()) auditPAW = false;
+	double pawProjectionError=0., pawTrialMetricError=0., pawProjectionCorrection=0.;
+	size_t pawProjectionCount=0;
 	//Compute / check the initial rotations:
 	ostringstream ossErr;
 	for(size_t ik=0; ik<kMesh.size(); ik++) if(isMine_q(ik,iSpin))
@@ -397,7 +403,30 @@ void WannierMinimizer::initRotations(int iSpin)
 		matrix CdagG, CdagGortho;
 		if(wannier.useProjectionThresholds or (not rotationsLoaded))
 		{	ColumnBundle trial = trialWfns(ke.point);
-			CdagG = getWfns(ke.point, iSpin) ^ O(trial);
+			ColumnBundle bloch = getWfns(ke.point, iSpin);
+			CdagG = bloch ^ O(trial);
+			if(auditPAW)
+			{
+				matrix smooth = e.gInfo.detR * (bloch ^ trial);
+				matrix reference = smooth, gram = e.gInfo.detR * (trial ^ trial);
+				for(auto sp: e.iInfo.species) if(sp->atpos.size())
+				{
+					auto projectors = sp->getV(trial);
+					matrix pc = (*projectors) ^ bloch, pg = (*projectors) ^ trial;
+					matrix q = sp->pawOverlap(vector3<>());
+					for(size_t atom=0; atom<sp->atpos.size(); atom++)
+					{
+						int first=atom*q.nRows(), last=first+q.nRows();
+						matrix ca=pc(first,last,0,pc.nCols()), ga=pg(first,last,0,pg.nCols());
+						reference += dagger(ca)*q*ga;
+						gram += dagger(ga)*q*ga;
+					}
+				}
+				pawProjectionError=std::max(pawProjectionError,nrm2(CdagG-reference)/std::max(1.,nrm2(reference)));
+				pawTrialMetricError=std::max(pawTrialMetricError,nrm2((trial ^ O(trial))-gram)/std::max(1.,nrm2(gram)));
+				pawProjectionCorrection=std::max(pawProjectionCorrection,nrm2(reference-smooth)/std::max(1e-30,nrm2(reference)));
+				pawProjectionCount++;
+			}
 			if(wannier.useProjectionThresholds)
 				CdagGortho = CdagG * orthoMatrix(trial ^ O(trial)); //orthonormalized version of projections
 		}
@@ -612,6 +641,17 @@ void WannierMinimizer::initRotations(int iSpin)
 			break;
 		}
 		ke.U = ke.U1 * ke.U2;
+	}
+	if(auditPAW)
+	{
+		mpiWorld->allReduce(pawProjectionError,MPIUtil::ReduceMax);
+		mpiWorld->allReduce(pawTrialMetricError,MPIUtil::ReduceMax);
+		mpiWorld->allReduce(pawProjectionCorrection,MPIUtil::ReduceMax);
+		mpiWorld->allReduce(pawProjectionCount,MPIUtil::ReduceSum);
+		logPrintf("PAW trial metric audit: %zu k points; projection error %.3le; Gram error %.3le; augmentation fraction %.3le\n",
+			pawProjectionCount,pawProjectionError,pawTrialMetricError,pawProjectionCorrection);
+		if(pawProjectionError>1e-9 || pawTrialMetricError>1e-9)
+			ossErr << "PAW trial projections or normalization do not match the AE metric.\n";
 	}
 	mpiWorld->checkErrors(ossErr);
 	suspendOperatorThreading();

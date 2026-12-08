@@ -21,6 +21,7 @@ processSet GBRV
 processSet GBRV-2017
 processSet SG15
 processSet SG15-pulay
+processSet CIDER-PBE
 
 
 #Add links to latest GBRV pseudopotentials:

@@ -197,7 +197,7 @@ void SpeciesInfo::setup(const Everything &everything)
 		{	needKE |= e->exCorr.needsKEdensity();
 			needEXX |= (e->exCorr.exxFactor()!=0.);
 		}
-		if(needKE || needEXX)
+		if((needKE && !isPAW()) || needEXX)
 			die("\nUltrasoft pseudopotentials do not currently support meta-GGA or hybrid functionals.\n");
 	}
 	

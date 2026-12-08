@@ -29,6 +29,10 @@ along with JDFTx.  If not, see <http://www.gnu.org/licenses/>.
 //! Types of exchange correlation functionals
 enum ExCorrType
 {
+#ifdef CIDER_ENABLED
+	ExCorrCIDER26XCSURFSCI, //!< CiderPress full nonlocal meta-GGA XC
+	ExCorrCIDER23X_NL_MGGA_DTR, //!< CiderPress nonlocal exchange mixed with PBE XC
+#endif
 	ExCorrLDA_PZ, //!< Perdew-Zunger LDA
 	ExCorrLDA_PW, //!< Perdew-Wang LDA (original version used in PW91)
 	ExCorrLDA_PW_prec, //!< Perdew-Wang LDA with higher precision constants used in PBE
@@ -93,12 +97,14 @@ public:
 	double operator()(const ScalarField& n, ScalarField* Vxc=0, IncludeTXC includeTXC=IncludeTXC(),
 		const ScalarField* tau=0, ScalarField* Vtau=0, matrix3<>* Exc_RRT=0) const;
 
-	//! Unpolarized internal PBE on an arbitrary quadrature (for PAW spheres).
-	bool supportsPAW() const;
+	bool supportsPAW() const; //!< whether native PAW one-center corrections are supported
+	bool usesCider() const; //!< CiderPress nonlocal XC interface
+	//! Unpolarized internal PBE on an arbitrary quadrature (for PBE PAW spheres).
 	void evaluatePAW(int count, const double* n, const double* sigma, double* energy, double* dn, double* dsigma) const;
 
 	double exxFactor() const; //!< retrieve the exact exchange scale factor (0 if no exact exchange)
 	double exxRange() const; //!< range parameter (omega) for screened exchange (0 for long-range exchange)
+	bool requiresUnsymmetrizedFields() const; //!< whether grid evaluation requires spatial symmetries disabled
 	bool needsKEdensity() const; //!< whether orbital KE density is required as an input (for meta GGAs)
 	bool hasEnergy() const; //!< whether functional supports a total energy (if not, only usable in SCF, and no forces)
 	
@@ -148,6 +154,10 @@ private:
 	double exxScaleOverride, exxOmegaOverride; //override default values of EXX scale and omega
 	friend struct CommandExchangeParameters; //command that sets the override parameters
 	
+	#ifdef CIDER_ENABLED
+	double ciderXmix = 0.25; //!< fraction of learned exchange for CIDER23X
+	std::shared_ptr<class CiderInterface> cider;
+#endif
 	std::shared_ptr<struct FunctionalList> functionals; //List of component functionals
 #ifdef LIBXC_ENABLED
 	int xcExchange, xcCorr, xcExcorr, xcKinetic; //LibXC codes for various functional components (0 if unused)

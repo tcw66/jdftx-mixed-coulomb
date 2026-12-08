@@ -22,6 +22,10 @@ along with JDFTx.  If not, see <http://www.gnu.org/licenses/>.
 
 
 EnumStringMap<ExCorrType> exCorrTypeMap(
+#ifdef CIDER_ENABLED
+	ExCorrCIDER26XCSURFSCI, "CIDER26XCSURFSCI",
+	ExCorrCIDER23X_NL_MGGA_DTR, "CIDER23X_NL_MGGA_DTR",
+#endif
 	ExCorrLDA_PZ, "lda", //Default LDA is PZ
 	ExCorrLDA_PZ, "lda-PZ", 
 	ExCorrLDA_PW, "lda-PW", 
@@ -43,6 +47,10 @@ EnumStringMap<ExCorrType> exCorrTypeMap(
 	ExCorrHF, "Hartree-Fock"
 );
 EnumStringMap<ExCorrType> exCorrDescriptionMap(
+#ifdef CIDER_ENABLED
+	ExCorrCIDER26XCSURFSCI, "CiderPress full nonlocal meta-GGA XC with PAW/PASDW reconstruction",
+	ExCorrCIDER23X_NL_MGGA_DTR, "CiderPress nonlocal meta-GGA exchange mixed with PBE exchange and correlation",
+#endif
 	ExCorrLDA_PZ, "Perdew-Zunger LDA", 
 	ExCorrLDA_PW, "Perdew-Wang LDA", 
 	ExCorrLDA_PW_prec, "Perdew-Wang LDA with extended precision (used by PBE)",
@@ -110,6 +118,13 @@ struct CommandElecExCorr : public Command
 			+ ".\n\nNote that lda is an alias for lda-pz, and gga for gga-pbe.\n\n";
 		hasDefault = true;
 		emptyParamError = "   eXchange/Correlation functional(s) must be specified.";
+		#ifdef CIDER_ENABLED
+		format += "\n\t| CIDER23X_NL_MGGA_DTR [<xmix>=0.25]";
+		comments += "For CIDER23X_NL_MGGA_DTR, <xmix> is the learned-exchange fraction in [0,1]:\n"
+			"(1-xmix) PBE exchange + xmix CIDER exchange + PBE correlation.\n"
+			"The published default is 0.25; 0.30 is the silicon-gap-calibrated composition.\n"
+			"This parameter does not add Hartree-Fock exchange.\n\n";
+		#endif
 		
 		#ifdef LIBXC_ENABLED
 		format += "\n\t| <funcX> <funcC>\n\t| <funcXC>";
@@ -151,6 +166,14 @@ protected:
 			#endif
 			else throw key + " is not a recognized exchange or exchange-correlation functional";
 		}
+		#ifdef CIDER_ENABLED
+		if(exCorr.exCorrType == ExCorrCIDER23X_NL_MGGA_DTR)
+		{
+			pl.get(exCorr.ciderXmix, 0.25, "xmix");
+			if(!std::isfinite(exCorr.ciderXmix) || exCorr.ciderXmix<0. || exCorr.ciderXmix>1.)
+				throw string("CIDER23X_NL_MGGA_DTR <xmix> must be finite and in [0,1]");
+		}
+		#endif
 		#ifdef LIBXC_ENABLED
 		if((exCorr.xcExchange || exCorr.xcExcorr) && !exCorr.xcCorr)
 		{	//LibXC will be used:
@@ -181,6 +204,9 @@ protected:
 			#endif
 			default:
 				logPrintf("%s", exCorrTypeMap.getString(exCorr.exCorrType));
+				#ifdef CIDER_ENABLED
+				if(exCorr.exCorrType == ExCorrCIDER23X_NL_MGGA_DTR) logPrintf(" %.17g",exCorr.ciderXmix);
+				#endif
 		}
 	}
 }

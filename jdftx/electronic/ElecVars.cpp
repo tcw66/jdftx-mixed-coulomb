@@ -272,16 +272,22 @@ void ElecVars::setup(const Everything &everything)
 			"R. Sundararaman, W. A. Goddard III and T. A. Arias, J. Chem. Phys. 146, 114104 (2017)");
 }
 
-ScalarFieldArray ElecVars::get_nXC(const ScalarFieldArray* n_alt) const
-{	const ScalarFieldArray& n_ref = n_alt ? *n_alt : n;
+ScalarFieldArray ElecVars::get_nXC(const ScalarFieldArray* n_alt, const ExCorr* functional) const
+{
+	const ScalarFieldArray& source=n_alt ? *n_alt : n;
+	const ExCorr& xc=functional ? *functional : e->exCorr;
+	ScalarField compensation;
+	if(xc.usesCider())
+		for(const auto& sp:e->iInfo.species) if(sp->paw) compensation+=sp->pawCompensationDensity();
+	if(!e->iInfo.nCore && !compensation) return source;
+	ScalarFieldArray result=clone(source);
+	if(compensation) result[0]-=compensation;
 	if(e->iInfo.nCore)
-	{	ScalarFieldArray nXC = clone(n_ref);
-		int nSpins = std::min(int(nXC.size()), 2); //1 for unpolarized and 2 for polarized
-		for(int s=0; s<nSpins; s++) //note that off-diagonal components of spin-density matrix are excluded
-			nXC[s] += (1./nSpins) * e->iInfo.nCore; //add core density
-		return nXC;
+	{
+		int ns=std::min(2,int(result.size()));
+		for(int s=0;s<ns;s++) result[s]+=(1./ns)*e->iInfo.nCore;
 	}
-	else return n_ref; //no cores
+	return result;
 }
 
 //Electronic density functional and gradient
@@ -350,7 +356,9 @@ void ElecVars::EdensityAndVscloc(Energies& ener, const ExCorr* alternateExCorr)
 	
 	// Exchange and correlation, and store the real space Vscloc with the odd historic normalization factor of JdagOJ:
 	const ExCorr& exCorr = alternateExCorr ? *alternateExCorr : e->exCorr;
-	ener.E["Exc"] = exCorr(get_nXC(), &Vxc, false, &tau, &Vtau);
+	ener.E["Exc"] = exCorr(get_nXC(nullptr, &exCorr), &Vxc, false, &tau, &Vtau);
+	if(exCorr.usesCider())
+		for(const auto& sp:e->iInfo.species) if(sp->paw) sp->pawSubtractCompensationXC(Vxc);
 	ener.E["EPAW"] = 0.;
 	for(auto sp: e->iInfo.species) ener.E["EPAW"] += sp->pawEnergyAndPotential(exCorr);
 	
